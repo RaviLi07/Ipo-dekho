@@ -1,0 +1,332 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Exact 6-Color Custom User Palette */
+  --color-midnight: #161E2F;
+  --color-twilight: #242F49;
+  --color-steel: #384358;
+  --color-peach: #FFA586;
+  --color-crimson: #B51A2B;
+  --color-burgundy: #541A2E;
+
+  /* Map structural slate & accent scales across every tab, card, chart & modal */
+  --color-slate-950: #161E2F;
+  --color-slate-900: #242F49;
+  --color-slate-800: #384358;
+  --color-slate-700: #4A5770;
+  --color-slate-600: #384358;
+  --color-slate-500: #66738B;
+  --color-slate-400: #A0AEC6;
+  --color-slate-300: #D7DCE8;
+  --color-slate-200: #ECDDD7;
+  --color-slate-100: #FAF1EC;
+  --color-slate-50: #FDF9F7;
+
+  /* Map primary accent (blue -> Crimson / Sunset Peach / Burgundy) */
+  --color-blue-950: #541A2E;
+  --color-blue-900: #6D1D35;
+  --color-blue-800: #8D1B30;
+  --color-blue-700: #9E182A;
+  --color-blue-600: #B51A2B;
+  --color-blue-500: #D93845;
+  --color-blue-400: #FFA586;
+  --color-blue-300: #FFBEA8;
+  --color-blue-200: #FFD6C7;
+  --color-blue-100: #FFEAE2;
+  --color-blue-50: #FFF4F0;
+
+  /* Harmonize secondary purple & amber badges into Burgundy & Sunset Peach */
+  --color-purple-950: #541A2E;
+  --color-purple-900: #6B1F3A;
+  --color-purple-800: #8C2545;
+  --color-purple-700: #6E1C36;
+  --color-purple-600: #B51A2B;
+  --color-purple-500: #D44755;
+  --color-purple-400: #FFA586;
+  --color-purple-300: #FFBEAA;
+  --color-purple-200: #F4C8D4;
+  --color-purple-50: #FDF1F4;
+
+  --color-amber-950: #541A2E;
+  --color-amber-800: #9E393B;
+  --color-amber-700: #9C2A2E;
+  --color-amber-500: #F48462;
+  --color-amber-400: #FFA586;
+  --color-amber-300: #FFC2AD;
+  --color-amber-200: #FFD8C9;
+  --color-amber-50: #FFF5F0;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html.light {
+    color-scheme: light;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    transition: background-color 0.2s ease, color 0.2s ease;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  html.dark body {
+    background-color: #161E2F;
+    color: #F6F2EE;
+    letter-spacing: 0.004em;
+  }
+
+  html.light body {
+    background-color: #FDF8F5;
+    color: #161E2F;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    text-wrap: balance;
+    letter-spacing: -0.02em;
+  }
+
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* ============================================================================
+   SUNSET-HORIZON TO MIDNIGHT-NAVY LAYERED CANVASES (Pure CSS, Zero JS overhead)
+   Uses all 6 exact swatches: #161E2F #242F49 #384358 #FFA586 #B51A2B #541A2E
+   ============================================================================ */
+.app-canvas-dark {
+  background-color: #161E2F;
+  background-image:
+    radial-gradient(ellipse 92% 40% at 50% -10%, rgba(181, 26, 43, 0.34), rgba(84, 26, 46, 0.2) 45%, transparent 75%),
+    radial-gradient(ellipse 72% 32% at 82% 10%, rgba(255, 165, 134, 0.2), rgba(56, 67, 88, 0.14) 48%, transparent 74%),
+    radial-gradient(ellipse 65% 36% at 14% 28%, rgba(56, 67, 88, 0.28), transparent 65%),
+    linear-gradient(180deg, rgba(36, 47, 73, 0.35) 0%, rgba(22, 30, 47, 0.92) 55%, rgba(84, 26, 46, 0.32) 100%);
+  background-attachment: fixed;
+}
+
+.app-canvas-light {
+  background-color: #FDF8F5;
+  background-image:
+    radial-gradient(ellipse 88% 36% at 18% -8%, rgba(255, 165, 134, 0.32), transparent 64%),
+    radial-gradient(ellipse 72% 34% at 86% 2%, rgba(181, 26, 43, 0.11), transparent 62%),
+    linear-gradient(180deg, rgba(255, 165, 134, 0.08) 0%, rgba(253, 248, 245, 0.96) 50%, rgba(56, 67, 88, 0.06) 100%);
+  background-attachment: fixed;
+}
+
+/* Signature 6-swatch continuous architectural top ribbon */
+.palette-spectrum-bar {
+  height: 3px;
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    #161E2F 0%,
+    #242F49 18%,
+    #384358 36%,
+    #FFA586 58%,
+    #B51A2B 78%,
+    #541A2E 100%
+  );
+}
+
+/* ============================================================================
+   LIGHTWEIGHT GPU-COMPOSITED DYNAMIC EFFECTS (transform & opacity only)
+   ============================================================================ */
+@keyframes auroraDriftA {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.5;
+  }
+  50% {
+    transform: translate3d(38px, -20px, 0) scale(1.14);
+    opacity: 0.72;
+  }
+}
+
+@keyframes auroraDriftB {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.38;
+  }
+  50% {
+    transform: translate3d(-44px, 22px, 0) scale(1.16);
+    opacity: 0.58;
+  }
+}
+
+@keyframes beamSweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(200%, 0, 0);
+  }
+}
+
+.aurora-orb-a {
+  will-change: transform, opacity;
+  animation: auroraDriftA 13s ease-in-out infinite;
+}
+
+.aurora-orb-b {
+  will-change: transform, opacity;
+  animation: auroraDriftB 16s ease-in-out infinite;
+}
+
+.energy-beam {
+  position: relative;
+  overflow: hidden;
+}
+
+.energy-beam::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, #242F49 0%, #384358 18%, #541A2E 40%, #B51A2B 64%, #FFA586 86%, #541A2E 100%);
+  opacity: 1;
+  pointer-events: none;
+}
+
+.energy-beam::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 42%;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, #FFA586 45%, #FFFFFF 65%, transparent);
+  will-change: transform;
+  animation: beamSweep 5.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  pointer-events: none;
+}
+
+/* Interactive cursor spotlight using pure CSS vars (zero React re-renders) */
+.hero-spotlight {
+  position: relative;
+}
+
+.hero-spotlight-glow {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    480px circle at var(--spot-x, 78%) var(--spot-y, 22%),
+    rgba(255, 165, 134, 0.22),
+    rgba(181, 26, 43, 0.12) 38%,
+    transparent 68%
+  );
+  opacity: 0.9;
+  transition: opacity 200ms ease;
+}
+
+.light .hero-spotlight-glow {
+  background: radial-gradient(
+    480px circle at var(--spot-x, 78%) var(--spot-y, 22%),
+    rgba(255, 165, 134, 0.42),
+    rgba(181, 26, 43, 0.1) 42%,
+    transparent 70%
+  );
+}
+
+/* Radiant display text gradient */
+.headline-accent-dark {
+  background: linear-gradient(100deg, #FFFFFF 0%, #FFA586 55%, #FF7868 85%, #FFFFFF 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.headline-accent-light {
+  background: linear-gradient(100deg, #161E2F 0%, #242F49 34%, #541A2E 68%, #B51A2B 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* High-performance magnetic card lift with crimson-peach rim glow */
+.dynamic-card {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+  content-visibility: auto;
+  contain-intrinsic-size: 280px;
+}
+
+.dynamic-card:hover {
+  transform: translate3d(0, -3px, 0);
+}
+
+.dark .dynamic-card:hover {
+  box-shadow:
+    0 18px 36px -14px rgba(10, 14, 24, 0.85),
+    0 0 0 1px rgba(255, 165, 134, 0.42),
+    0 10px 26px -10px rgba(181, 26, 43, 0.42);
+}
+
+.light .dynamic-card:hover {
+  box-shadow:
+    0 14px 28px -12px rgba(84, 26, 46, 0.18),
+    0 0 0 1px rgba(181, 26, 43, 0.28);
+}
+
+/* Respect accessibility motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  .aurora-orb-a,
+  .aurora-orb-b,
+  .energy-beam::after {
+    animation: none !important;
+  }
+  .dynamic-card:hover {
+    transform: none;
+  }
+}
+
+/* Clean utility for hiding horizontal scrollbars on ticker / tab strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Scrollbar customization matching #161E2F / #384358 / #B51A2B */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: #384358;
+  border-radius: 4px;
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: #B51A2B;
+}
+
+.light ::-webkit-scrollbar-thumb {
+  background: #DFCFC9;
+  border-radius: 4px;
+}
+
+.light ::-webkit-scrollbar-thumb:hover {
+  background: #B51A2B;
+}

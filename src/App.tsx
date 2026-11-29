@@ -1,0 +1,588 @@
+import React, { useState, useCallback, lazy, Suspense } from 'react';
+import { ALL_IPOS } from './data/ipoData';
+import { IPORecord, LiveStockQuote } from './types/ipo';
+import { Header } from './components/Header';
+import { MarketOverviewStrip } from './components/MarketOverviewStrip';
+import { MarketTickerTape } from './components/MarketTickerTape';
+import { HomePage } from './components/HomePage';
+import { ThemeProvider, useTheme } from './context/ThemeContext';
+import {
+  Building2,
+  Layers,
+  BarChart3,
+  TrendingUp,
+  Users,
+  ShieldAlert,
+  Bell,
+  Sparkles,
+} from 'lucide-react';
+
+import { PriceAlertToastStack } from './components/PriceAlertToastStack';
+import { PriceAlertProvider, usePriceAlerts } from './context/PriceAlertContext';
+import { autoResolveAllIPOs, evaluateIPOLifecycle } from './services/ipoLifecycleEngine';
+import { applyPageSEO } from './services/seoManager';
+
+// Code-split heavy chart/research tabs & modals so initial homepage stays ultra-light and instant
+const OverviewTab = lazy(() => import('./components/tabs/OverviewTab').then((m) => ({ default: m.OverviewTab })));
+const FinancialsTab = lazy(() => import('./components/tabs/FinancialsTab').then((m) => ({ default: m.FinancialsTab })));
+const RatiosDuPontTab = lazy(() => import('./components/tabs/RatiosDuPontTab').then((m) => ({ default: m.RatiosDuPontTab })));
+const ValuationDCFTab = lazy(() => import('./components/tabs/ValuationDCFTab').then((m) => ({ default: m.ValuationDCFTab })));
+const SubscriptionTab = lazy(() => import('./components/tabs/SubscriptionTab').then((m) => ({ default: m.SubscriptionTab })));
+const GmpTrackerTab = lazy(() => import('./components/tabs/GmpTrackerTab').then((m) => ({ default: m.GmpTrackerTab })));
+const RhpRisksTab = lazy(() => import('./components/tabs/RhpRisksTab').then((m) => ({ default: m.RhpRisksTab })));
+const AnnouncementsTab = lazy(() => import('./components/tabs/AnnouncementsTab').then((m) => ({ default: m.AnnouncementsTab })));
+const AIAssistantTab = lazy(() => import('./components/tabs/AIAssistantTab').then((m) => ({ default: m.AIAssistantTab })));
+const AllotmentCheckerModal = lazy(() =>
+  import('./components/AllotmentCheckerModal').then((m) => ({ default: m.AllotmentCheckerModal }))
+);
+const PriceAlertModal = lazy(() =>
+  import('./components/PriceAlertModal').then((m) => ({ default: m.PriceAlertModal }))
+);
+
+function AppContent() {
+  const { isDark } = useTheme();
+  const { evaluateAgainstIPOs } = usePriceAlerts();
+  const initialResolved = autoResolveAllIPOs(ALL_IPOS).ipos;
+  const [allIPOs, setAllIPOs] = useState<IPORecord[]>(initialResolved);
+  const [selectedIPO, setSelectedIPO] = useState<IPORecord | null>(null);
+  const [currencyUnit, setCurrencyUnit] = useState<'CR' | 'LAKH'>('CR');
+  const [isAllotmentOpen, setIsAllotmentOpen] = useState(false);
+  const [allotmentSelectedCin, setAllotmentSelectedCin] = useState<string | undefined>(undefined);
+  const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string>('');
+  const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<
+    | 'OVERVIEW'
+    | 'FINANCIALS'
+    | 'RATIOS_DUPONT'
+    | 'VALUATION_DCF'
+    | 'SUBSCRIPTION'
+    | 'GMP_TRACKER'
+    | 'RHP_RISKS'
+    | 'ANNOUNCEMENTS'
+    | 'AI_ASSISTANT'
+  >('OVERVIEW');
+
+  // Automated real-time lifecycle audit (automatically updates status as calendar dates arrive)
+  React.useEffect(() => {
+    const interval = setInterval(() => {
+      setAllIPOs((prev) => {
+        const { ipos: updated } = autoResolveAllIPOs(prev);
+        return updated;
+      });
+      setSelectedIPO((current) => {
+        if (!current) return current;
+        const { ipo: refreshed } = evaluateIPOLifecycle(current);
+        return refreshed;
+      });
+    }, 60000);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Fetch full live-synced IPO registry (upcoming/open NSE/BSE issues + live subscriptions + live GMP + listed prices)
+  const fetchLiveRegistry = useCallback(async (forceRefresh = false, signal?: AbortSignal) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    setIsSyncingLive(true);
+    const url = forceRefresh ? '/api/v1/ipo/full?refresh=1' : '/api/v1/ipo/full';
+
+    const attemptFetch = async (): Promise<Response> => {
+      return fetch(url, { signal, cache: 'no-store' });
+    };
+
+    try {
+      let res: Response;
+      try {
+        res = await attemptFetch();
+      } catch (firstErr) {
+        if (signal?.aborted) return;
+        // Brief retry in case the server was mid-restart or hit a transient network blip
+        await new Promise((resolve) => setTimeout(resolve, 1800));
+        if (signal?.aborted) return;
+        res = await attemptFetch();
+      }
+
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (signal?.aborted) return;
+      if (!payload?.success || !Array.isArray(payload.data) || payload.data.length === 0) return;
+
+      const remoteIpos: IPORecord[] = payload.data;
+      const remoteByCin = new Map<string, IPORecord>(
+        remoteIpos.map((item) => [item.company.cin.toUpperCase(), item])
+      );
+
+      const statusRank: Record<string, number> = { OPEN: 0, UPCOMING: 1, CLOSED: 2, LISTED: 3 };
+      setAllIPOs((prev) => {
+        // Keep any custom user-ingested/searched stocks not in remote list
+        const customExtras = prev.filter((item) => !remoteByCin.has(item.company.cin.toUpperCase()));
+        const resolved = autoResolveAllIPOs([...remoteIpos, ...customExtras]).ipos;
+        return resolved.sort((a, b) => {
+          const rA = statusRank[a.issue.status] ?? 4;
+          const rB = statusRank[b.issue.status] ?? 4;
+          if (rA !== rB) return rA - rB;
+          if (a.issue.status === 'OPEN' || a.issue.status === 'UPCOMING') {
+            return (a.issue.biddingStartDate || '9999-12-31').localeCompare(b.issue.biddingStartDate || '9999-12-31');
+          }
+          return (b.issue.listingDate || '0000-01-01').localeCompare(a.issue.listingDate || '0000-01-01');
+        });
+      });
+
+      setSelectedIPO((current) => {
+        if (!current) return current;
+        const fresh = remoteByCin.get(current.company.cin.toUpperCase());
+        return fresh ? evaluateIPOLifecycle(fresh).ipo : current;
+      });
+
+      if (payload.syncedAt) {
+        setLastLiveSyncAt(payload.syncedAt);
+      }
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+      console.warn('Live NSE/BSE IPO registry sync temporarily unavailable; using cached data.');
+    } finally {
+      if (!signal?.aborted) {
+        setIsSyncingLive(false);
+      }
+    }
+  }, []);
+
+  // Poll live primary & secondary market data on mount and every 60 seconds (pauses when tab is hidden)
+  React.useEffect(() => {
+    const controller = new AbortController();
+    void fetchLiveRegistry(false, controller.signal);
+
+    const liveInterval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void fetchLiveRegistry(false, controller.signal);
+    }, 60000);
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void fetchLiveRegistry(false, controller.signal);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      controller.abort();
+      clearInterval(liveInterval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [fetchLiveRegistry]);
+
+  // Evaluate active price alerts whenever live NSE/BSE quotes refresh
+  React.useEffect(() => {
+    evaluateAgainstIPOs(allIPOs);
+  }, [allIPOs, evaluateAgainstIPOs]);
+
+  // Propagate single-stock live quote updates from LiveStockTracker
+  const handleQuoteUpdate = useCallback((cin: string, quote: LiveStockQuote) => {
+    setAllIPOs((prev) =>
+      prev.map((ipo) =>
+        ipo.company.cin === cin ? { ...ipo, liveQuote: quote } : ipo
+      )
+    );
+    setSelectedIPO((current) =>
+      current && current.company.cin === cin ? { ...current, liveQuote: quote } : current
+    );
+  }, []);
+
+  // Parse URL query parameter for deep linking
+  React.useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const cinParam = params.get('cin');
+      const tickerParam = params.get('ticker');
+      if (cinParam) {
+        const found = allIPOs.find((i) => i.company.cin.toUpperCase() === cinParam.toUpperCase());
+        if (found) setSelectedIPO(found);
+      } else if (tickerParam) {
+        const found = allIPOs.find((i) => i.company.ticker?.toUpperCase() === tickerParam.toUpperCase());
+        if (found) setSelectedIPO(found);
+      }
+    }
+  }, [allIPOs.length]);
+
+  // Keep dynamic page title, meta description, OpenGraph, canonical URL, and JSON-LD in sync
+  React.useEffect(() => {
+    applyPageSEO(selectedIPO);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (selectedIPO) {
+        const key = selectedIPO.company.ticker || selectedIPO.company.cin;
+        url.searchParams.set('ticker', key);
+        url.searchParams.delete('cin');
+      } else {
+        url.searchParams.delete('ticker');
+        url.searchParams.delete('cin');
+      }
+      window.history.replaceState({}, '', url.pathname + url.search);
+    }
+  }, [selectedIPO?.company.cin, selectedIPO?.liveQuote?.cmp, selectedIPO?.issue.status]);
+
+  const scalar = currencyUnit === 'CR' ? 1 : 100;
+  const unitLabel = currencyUnit === 'CR' ? '₹ Cr' : '₹ Lakhs';
+
+  const handleIPOUploaded = (newIpo: IPORecord) => {
+    setAllIPOs((prev) => [newIpo, ...prev.filter((i) => i.company.cin !== newIpo.company.cin)]);
+    setSelectedIPO(newIpo);
+  };
+
+  const handleSyncCompleted = async () => {
+    await fetchLiveRegistry(true);
+  };
+
+  const tabs = [
+    { key: 'OVERVIEW', label: 'Company Overview & Objects', icon: Building2 },
+    { key: 'FINANCIALS', label: '3-Year Financials (Ind AS)', icon: BarChart3 },
+    { key: 'RATIOS_DUPONT', label: 'DuPont Analysis & Red Flags', icon: Layers },
+    { key: 'VALUATION_DCF', label: 'Peer Multiples & DCF Model', icon: TrendingUp },
+    { key: 'SUBSCRIPTION', label: 'Institutional Demand & Anchors', icon: Users },
+    { key: 'GMP_TRACKER', label: 'Unofficial GMP Tracker', icon: TrendingUp },
+    { key: 'RHP_RISKS', label: 'RHP Risk Factors', icon: ShieldAlert },
+    { key: 'ANNOUNCEMENTS', label: 'Regulatory Filings & News', icon: Bell },
+    { key: 'AI_ASSISTANT', label: 'AI Equity Research Desk', icon: Sparkles },
+  ];
+
+  return (
+    <div className={`min-h-screen font-sans antialiased flex flex-col transition-colors duration-200 selection:bg-[#B51A2B] selection:text-white ${
+      isDark ? 'app-canvas-dark text-[#F4F1EE]' : 'app-canvas-light text-[#161E2F]'
+    }`}>
+      {/* 6-Color Palette Architectural Ribbon */}
+      <div className="palette-spectrum-bar shrink-0" aria-hidden="true" />
+
+      {/* Top Header */}
+      <Header
+        selectedIPO={selectedIPO}
+        allIPOs={allIPOs}
+        onSelectIPO={setSelectedIPO}
+        currencyUnit={currencyUnit}
+        setCurrencyUnit={setCurrencyUnit}
+        onIPOUploaded={handleIPOUploaded}
+        onSyncCompleted={handleSyncCompleted}
+      />
+
+      {/* Market Overview Live Strip */}
+      <MarketOverviewStrip ipos={allIPOs} scalar={scalar} unitLabel={unitLabel} />
+
+      {/* Continuous Live Streaming Ticker Tape */}
+      <MarketTickerTape ipos={allIPOs} onSelectIPO={setSelectedIPO} selectedIPO={selectedIPO} />
+
+      {/* Main Container */}
+      {!selectedIPO ? (
+        <main className="flex-1 max-w-7xl w-full mx-auto p-4 lg:p-6">
+          <HomePage
+            ipos={allIPOs}
+            onSelectIPO={setSelectedIPO}
+            onStockFetched={handleIPOUploaded}
+            onOpenAllotmentChecker={(cin) => {
+              setAllotmentSelectedCin(cin);
+              setIsAllotmentOpen(true);
+            }}
+            scalar={scalar}
+            unitLabel={unitLabel}
+            lastLiveSyncAt={lastLiveSyncAt}
+            isSyncingLive={isSyncingLive}
+            onRefreshLive={() => fetchLiveRegistry(true)}
+          />
+        </main>
+      ) : (
+        <div className="flex-1 flex flex-col">
+          {/* Sub-Header Analytical Strip for Selected IPO */}
+          <div className={`border-b px-4 lg:px-6 py-4 shadow-xs transition ${
+            isDark ? 'bg-[#242F49]/95 border-[#384358]' : 'bg-white/95 border-[#E9DCD6]'
+          }`}>
+            <div className="max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              {/* Company Identity */}
+              <div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <h1 className={`text-xl sm:text-2xl font-bold tracking-tight font-display ${
+                    isDark ? 'text-white' : 'text-[#161E2F]'
+                  }`}>
+                    {selectedIPO.company.name}
+                  </h1>
+                  {selectedIPO.company.ticker && (
+                    <span className={`text-xs px-2 py-0.5 rounded font-mono font-medium ${
+                      isDark ? 'bg-slate-800 text-blue-300 border border-slate-700' : 'bg-blue-50 text-blue-700 border border-blue-200'
+                    }`}>
+                      {selectedIPO.company.ticker}
+                    </span>
+                  )}
+                  <span
+                    className={`text-xs px-2.5 py-0.5 rounded font-mono font-medium ${
+                      selectedIPO.issue.status === 'LISTED'
+                        ? isDark ? 'bg-emerald-950 text-emerald-400 border border-emerald-800' : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                        : selectedIPO.issue.status === 'OPEN'
+                        ? 'bg-blue-950 text-blue-400 border border-blue-800 animate-pulse'
+                        : selectedIPO.issue.status === 'CLOSED'
+                        ? isDark ? 'bg-purple-950 text-purple-300 border border-purple-800' : 'bg-purple-50 text-purple-700 border border-purple-200'
+                        : isDark ? 'bg-amber-950 text-amber-300 border border-amber-800' : 'bg-amber-50 text-amber-700 border border-amber-200'
+                    }`}
+                  >
+                    {selectedIPO.issue.status}
+                  </span>
+                  <span className={`text-xs px-2 py-0.5 rounded font-mono border ${
+                    isDark ? 'bg-slate-800 text-slate-300 border-slate-700' : 'bg-slate-100 text-slate-700 border-slate-200'
+                  }`}>
+                    {selectedIPO.issue.exchange}
+                  </span>
+                </div>
+                <p className={`text-xs mt-1 font-mono ${
+                  isDark ? 'text-slate-400' : 'text-slate-500'
+                }`}>
+                  CIN: {selectedIPO.company.cin} | Sector: {selectedIPO.company.industry}
+                </p>
+              </div>
+
+              {/* Primary Financial Key Metrics */}
+              <div className="flex flex-wrap items-center gap-4 sm:gap-6 text-right">
+                <div>
+                  <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
+                    isDark ? 'text-slate-400' : 'text-slate-500'
+                  }`}>
+                    Price Band
+                  </span>
+                  <span className={`text-sm font-bold font-mono ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                    {selectedIPO.issue.isPriceBandTba || selectedIPO.issue.priceBandHigh === 0
+                      ? 'TBA'
+                      : `₹${selectedIPO.issue.priceBandLow} - ₹${selectedIPO.issue.priceBandHigh}`}
+                  </span>
+                  <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                    Lot: {selectedIPO.issue.lotSize > 0 ? `${selectedIPO.issue.lotSize} Shares` : 'TBA'}
+                  </span>
+                </div>
+
+                <div className={`pl-4 sm:pl-6 border-l ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                  <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
+                    isDark ? 'text-slate-400' : 'text-slate-500'
+                  }`}>
+                    Total Issue Size
+                  </span>
+                  <span className="text-sm font-bold text-blue-600 dark:text-blue-400 font-mono">
+                    {selectedIPO.issue.totalIssueSizeCr > 0
+                      ? `₹${(selectedIPO.issue.totalIssueSizeCr * scalar).toLocaleString()} ${unitLabel}`
+                      : `${selectedIPO.issue.ofsSharesCr} Cr Shares (TBA)`}
+                  </span>
+                  <span className="text-[10px] text-amber-500 font-mono block font-semibold">
+                    {selectedIPO.issue.freshIssueAmountCr === 0
+                      ? '100% OFS'
+                      : `Fresh: ₹${selectedIPO.issue.freshIssueAmountCr} Cr`}
+                  </span>
+                </div>
+
+                <div className={`pl-4 sm:pl-6 border-l ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                  <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
+                    isDark ? 'text-slate-400' : 'text-slate-500'
+                  }`}>
+                    QIB Subscription
+                  </span>
+                  <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono">
+                    {selectedIPO.subscriptions.find((s) => s.category.includes('QIB') || s.category.includes('Qualified'))?.multiplier || 0}x
+                  </span>
+                  <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    Total: {selectedIPO.subscriptions.find((s) => s.category.includes('Overall'))?.multiplier || 0}x
+                  </span>
+                </div>
+
+                {selectedIPO.liveQuote && selectedIPO.issue.status === 'LISTED' ? (
+                  <div className={`pl-4 sm:pl-6 border-l ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                    <span className="flex items-center justify-end gap-1 text-[10px] uppercase tracking-wider font-semibold text-emerald-500">
+                      Live CMP ({selectedIPO.liveQuote.exchangeName || 'NSE/BSE'})
+                    </span>
+                    <span className={`text-sm font-extrabold font-mono ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                      ₹{selectedIPO.liveQuote.cmp.toFixed(2)}
+                    </span>
+                    <span
+                      className={`text-[10px] font-mono block font-semibold ${
+                        selectedIPO.liveQuote.listingReturnPct >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                      }`}
+                    >
+                      {selectedIPO.liveQuote.listingReturnPct >= 0 ? '+' : ''}
+                      {selectedIPO.liveQuote.listingReturnPct.toFixed(1)}% vs Allotment
+                    </span>
+                  </div>
+                ) : (
+                  <div className={`pl-4 sm:pl-6 border-l ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                    <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
+                      isDark ? 'text-slate-400' : 'text-slate-500'
+                    }`}>
+                      Reported GMP
+                    </span>
+                    <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono">
+                      +₹{selectedIPO.gmpQuotes[0]?.gmp || 0}
+                    </span>
+                    <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                      {!selectedIPO.issue.isPriceBandTba && selectedIPO.issue.priceBandHigh > 0
+                        ? `+${(((selectedIPO.gmpQuotes[0]?.gmp || 0) / selectedIPO.issue.priceBandHigh) * 100).toFixed(1)}% Est.`
+                        : 'Band TBA'}
+                    </span>
+                  </div>
+                )}
+
+                <div className={`pl-4 sm:pl-6 border-l hidden sm:block ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                  <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
+                    isDark ? 'text-slate-400' : 'text-slate-500'
+                  }`}>
+                    Fundamental Score
+                  </span>
+                  <span className="text-sm font-bold text-purple-600 dark:text-purple-400 font-mono">
+                    {selectedIPO.scorecard.totalScore}/100
+                  </span>
+                  <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Tier 1 Rating</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Tab Navigation Strip */}
+          <div className={`border-b px-4 lg:px-6 sticky top-14 z-30 overflow-x-auto no-scrollbar transition ${
+            isDark ? 'bg-[#161E2F]/95 border-[#384358] backdrop-blur-md' : 'bg-white/95 border-[#E9DCD6] shadow-2xs backdrop-blur-md'
+          }`}>
+            <div className="max-w-7xl mx-auto flex space-x-6 text-xs font-semibold whitespace-nowrap">
+              {tabs.map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    onClick={() => setActiveTab(tab.key as any)}
+                    className={`py-3 border-b-2 transition flex items-center gap-1.5 font-sans ${
+                      isActive
+                        ? isDark
+                          ? 'border-[#FFA586] text-[#FFA586] font-bold'
+                          : 'border-[#B51A2B] text-[#B51A2B] font-bold'
+                        : isDark
+                        ? 'border-transparent text-slate-300/80 hover:text-white'
+                        : 'border-transparent text-[#384358] hover:text-[#161E2F]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Active Tab Research Panel (Code-split for instant initial load) */}
+          <main className="flex-1 max-w-7xl w-full mx-auto p-4 lg:p-6 space-y-6">
+            <Suspense
+              fallback={
+                <div
+                  className={`rounded-xl border p-8 animate-pulse space-y-4 ${
+                    isDark ? 'bg-[#242F49]/70 border-[#384358]' : 'bg-white border-[#E9DCD6]'
+                  }`}
+                >
+                  <div className={`h-5 w-48 rounded ${isDark ? 'bg-[#384358]' : 'bg-[#EFE4DF]'}`} />
+                  <div className={`h-32 w-full rounded-lg ${isDark ? 'bg-[#161E2F]/70' : 'bg-[#FAF3F0]'}`} />
+                </div>
+              }
+            >
+              {activeTab === 'OVERVIEW' && (
+                <OverviewTab
+                  ipo={selectedIPO}
+                  scalar={scalar}
+                  unitLabel={unitLabel}
+                  onQuoteUpdate={handleQuoteUpdate}
+                />
+              )}
+
+              {activeTab === 'FINANCIALS' && (
+                <FinancialsTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
+              )}
+
+              {activeTab === 'RATIOS_DUPONT' && (
+                <RatiosDuPontTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
+              )}
+
+              {activeTab === 'VALUATION_DCF' && (
+                <ValuationDCFTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
+              )}
+
+              {activeTab === 'SUBSCRIPTION' && (
+                <SubscriptionTab
+                  ipo={selectedIPO}
+                  allIPOs={allIPOs}
+                  scalar={scalar}
+                  unitLabel={unitLabel}
+                />
+              )}
+
+              {activeTab === 'GMP_TRACKER' && (
+                <GmpTrackerTab
+                  ipo={selectedIPO}
+                  allIPOs={allIPOs}
+                  onSelectIPO={setSelectedIPO}
+                  onOpenAllotmentModal={() => {
+                    setAllotmentSelectedCin(selectedIPO.company.cin);
+                    setIsAllotmentOpen(true);
+                  }}
+                />
+              )}
+
+              {activeTab === 'RHP_RISKS' && <RhpRisksTab ipo={selectedIPO} />}
+
+              {activeTab === 'ANNOUNCEMENTS' && <AnnouncementsTab ipo={selectedIPO} />}
+
+              {activeTab === 'AI_ASSISTANT' && <AIAssistantTab ipo={selectedIPO} />}
+            </Suspense>
+          </main>
+        </div>
+      )}
+
+      {/* Direct Registrar Allotment Status Modal (Lazy-loaded on demand) */}
+      {isAllotmentOpen && (
+        <Suspense fallback={null}>
+          <AllotmentCheckerModal
+            isOpen={isAllotmentOpen}
+            onClose={() => setIsAllotmentOpen(false)}
+            ipos={allIPOs}
+            initialSelectedCin={allotmentSelectedCin || selectedIPO?.company.cin}
+          />
+        </Suspense>
+      )}
+
+      {/* Listed IPO Price Alerts Modal & Real-Time Toast Prompts */}
+      <Suspense fallback={null}>
+        <PriceAlertModal allIPOs={allIPOs} onSelectIPO={setSelectedIPO} />
+      </Suspense>
+      <PriceAlertToastStack allIPOs={allIPOs} onSelectIPO={setSelectedIPO} />
+
+      {/* Institutional Legal & Regulatory Footer */}
+      <div className="palette-spectrum-bar shrink-0 mt-auto" aria-hidden="true" />
+      <footer className={`px-4 lg:px-6 py-6 text-xs transition ${
+        isDark ? 'bg-[#161E2F]/95 text-slate-300/80' : 'bg-white/95 text-[#384358]'
+      }`}>
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
+          <div className="space-y-1 text-center md:text-left">
+            <p className={`font-bold not-italic no-underline font-display tracking-tight ${isDark ? 'text-[#FFA586]' : 'text-[#541A2E]'}`}>
+              IPO DEKHO RESEARCH TERMINAL – REGULATORY DATA GOVERNANCE FRAMEWORK
+            </p>
+            <p className="text-[11px] leading-relaxed">
+              Financial data sourced from SEBI Offer Documents (RHP/DRHP) and Indian Stock Exchanges (NSE / BSE).
+              Grey Market Premium (GMP) is strictly unofficial and unregulated. This platform is an analytical research tool
+              and does not offer guaranteed investment advice.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-4 font-mono text-[11px] whitespace-nowrap">
+            <span>SEBI ICDR Compliant</span>
+            <span>•</span>
+            <span>Ind AS Standards</span>
+            <span>•</span>
+            <span>INR (₹ Crores)</span>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <PriceAlertProvider>
+        <AppContent />
+      </PriceAlertProvider>
+    </ThemeProvider>
+  );
+}

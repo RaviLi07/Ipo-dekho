@@ -1,0 +1,6 @@
+{
+  "name": "IPO Dekho",
+  "description": "Institutional AI-powered IPO research, financial modeling, DuPont analysis, RHP validation, and valuation platform for the Indian stock market (NSE, BSE, SME).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

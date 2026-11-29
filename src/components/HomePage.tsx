@@ -1,0 +1,1531 @@
+import React, { useState, useRef, useCallback } from 'react';
+import { IPORecord } from '../types/ipo';
+import { IPOSearchBar } from './IPOSearchBar';
+import { useTheme } from '../context/ThemeContext';
+import { usePriceAlerts } from '../context/PriceAlertContext';
+import { INDIAN_STOCK_MASTER_DIRECTORY, StockMasterItem } from '../data/indianStockMasterIndex';
+import { hydrateStockRecord } from '../services/stockHydrator';
+import {
+  Building2,
+  Layers,
+  Award,
+  Sparkles,
+  ChevronRight,
+  Search,
+  Globe2,
+  ListFilter,
+  Clock,
+  Bell,
+  BellRing,
+  RefreshCw,
+} from 'lucide-react';
+import { getCurrentISTDateString } from '../services/ipoLifecycleEngine';
+
+interface HomePageProps {
+  ipos: IPORecord[];
+  onSelectIPO: (ipo: IPORecord) => void;
+  onStockFetched?: (ipo: IPORecord) => void;
+  onOpenAllotmentChecker?: (cin: string) => void;
+  scalar: number;
+  unitLabel: string;
+  lastLiveSyncAt?: string;
+  isSyncingLive?: boolean;
+  onRefreshLive?: () => void;
+}
+
+function formatShortDate(dateStr?: string): string {
+  if (!dateStr) return 'TBA';
+  const parts = dateStr.split('-');
+  if (parts.length !== 3) return dateStr;
+  const year = parseInt(parts[0], 10);
+  const month = parseInt(parts[1], 10) - 1;
+  const day = parseInt(parts[2], 10);
+  const d = new Date(Date.UTC(year, month, day));
+  if (isNaN(d.getTime())) return dateStr;
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
+function getCountdownLabel(ipo: IPORecord, referenceDate: Date = new Date()): string {
+  const parseUtc = (s?: string) => {
+    if (!s) return null;
+    const p = s.split('-');
+    if (p.length !== 3) return null;
+    return Date.UTC(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+  };
+  const istTodayStr = getCurrentISTDateString(referenceDate);
+  const todayUtc = parseUtc(istTodayStr) ?? Date.UTC(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
+
+  const startUtc = parseUtc(ipo.issue.biddingStartDate);
+  const endUtc = parseUtc(ipo.issue.biddingEndDate);
+  const allotUtc = parseUtc(ipo.issue.allotmentDate);
+  const listUtc = parseUtc(ipo.issue.listingDate);
+
+  if (ipo.issue.status === 'LISTED' || (listUtc !== null && todayUtc >= listUtc)) {
+    return 'Listed';
+  }
+  if (ipo.issue.status === 'OPEN' && endUtc !== null) {
+    const days = Math.max(0, Math.round((endUtc - todayUtc) / 86400000));
+    return days === 0 ? 'Closes today' : `Closes in ${days} day${days === 1 ? '' : 's'}`;
+  }
+  if (ipo.issue.status === 'CLOSED') {
+    if (allotUtc !== null && todayUtc === allotUtc) return 'Allotment today';
+    if (listUtc !== null) {
+      const days = Math.max(0, Math.round((listUtc - todayUtc) / 86400000));
+      return days === 0 ? 'Lists today' : `Lists in ${days} day${days === 1 ? '' : 's'}`;
+    }
+    return 'Closed';
+  }
+  if (startUtc !== null && todayUtc < startUtc) {
+    const days = Math.max(1, Math.round((startUtc - todayUtc) / 86400000));
+    return `Opens in ${days} day${days === 1 ? '' : 's'}`;
+  }
+  return ipo.issue.status;
+}
+
+function getBoardCategory(ipo: IPORecord): 'MAINBOARD' | 'SME' {
+  if (ipo.issue.boardType) return ipo.issue.boardType;
+  const ex = ipo.issue.exchange.toUpperCase();
+  return ex.includes('SME') || ex.includes('EMERGE') ? 'SME' : 'MAINBOARD';
+}
+
+function getBoardLabel(ipo: IPORecord): string {
+  const ex = ipo.issue.exchange.toUpperCase();
+  if (ex.includes('NSE') && (ex.includes('SME') || ex.includes('EMERGE'))) return 'NSE SME';
+  if (ex.includes('BSE') && ex.includes('SME')) return 'BSE SME';
+  if (ex.includes('SME') || ex.includes('EMERGE')) return 'SME';
+  return 'Mainboard';
+}
+
+export const HomePage: React.FC<HomePageProps> = ({
+  ipos,
+  onSelectIPO,
+  onStockFetched,
+  onOpenAllotmentChecker,
+  scalar,
+  unitLabel,
+  lastLiveSyncAt,
+  isSyncingLive,
+  onRefreshLive,
+}) => {
+  const { isDark } = useTheme();
+  const { openAlertModal, getAlertsForCin } = usePriceAlerts();
+  const heroRef = useRef<HTMLDivElement>(null);
+  const rafRef = useRef<number | null>(null);
+
+  // Zero-rerender GPU cursor spotlight on hero banner
+  const handleHeroMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const el = heroRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      el.style.setProperty('--spot-x', `${x}px`);
+      el.style.setProperty('--spot-y', `${y}px`);
+    });
+  }, []);
+
+  // Primary View Switcher: Live IPO Board (ipopremium.in layout), Screener Directory, or IPO Dossier Cards
+  const [activeMainSection, setActiveMainSection] = useState<'IPO_BOARD' | 'ALL_SCREENER' | 'IPO_DOSSIERS'>(
+    'IPO_BOARD'
+  );
+
+  // ipopremium.in Live Board Filters
+  const [boardStatusFilter, setBoardStatusFilter] = useState<'ALL' | 'OPEN' | 'UPCOMING' | 'CLOSED'>('ALL');
+  const [boardTypeFilter, setBoardTypeFilter] = useState<'ALL' | 'MAINBOARD' | 'SME'>('ALL');
+  const [boardSearch, setBoardSearch] = useState('');
+  const [boardEntriesLimit, setBoardEntriesLimit] = useState<number>(50);
+
+  // Screener Directory Category Filter
+  const [screenerCategory, setScreenerCategory] = useState<
+    'ALL' | 'NIFTY_50' | 'RECENT_IPO' | 'UPCOMING_IPO' | 'DEFENSE_CAPGOODS' | 'TECH_FINTECH' | 'BANKING'
+  >('ALL');
+  const [directorySearch, setDirectorySearch] = useState('');
+
+  // Primary IPO Cards Filter
+  const [ipoFilter, setIpoFilter] = useState<'ALL' | 'UPCOMING' | 'LISTED'>('ALL');
+
+  const handleSelectMasterStock = (item: StockMasterItem) => {
+    const existing = ipos.find(
+      (i) =>
+        i.company.ticker?.toUpperCase() === item.ticker.toUpperCase() ||
+        i.company.cin.toUpperCase() === item.cin.toUpperCase()
+    );
+
+    if (existing) {
+      onSelectIPO(existing);
+    } else {
+      const hydrated = hydrateStockRecord(item);
+      if (onStockFetched) {
+        onStockFetched(hydrated);
+      }
+      onSelectIPO(hydrated);
+    }
+  };
+
+  // Filter & deterministically sort Live IPO Board rows (OPEN -> UPCOMING -> CLOSED -> LISTED)
+  const boardStatusRank: Record<string, number> = { OPEN: 0, UPCOMING: 1, CLOSED: 2, LISTED: 3 };
+  const filteredBoardIPOs = ipos
+    .filter((item) => {
+      if (boardStatusFilter === 'OPEN' && item.issue.status !== 'OPEN') return false;
+      if (boardStatusFilter === 'UPCOMING' && item.issue.status !== 'UPCOMING') return false;
+      if (boardStatusFilter === 'CLOSED' && item.issue.status !== 'CLOSED' && item.issue.status !== 'LISTED')
+        return false;
+
+      const board = getBoardCategory(item);
+      if (boardTypeFilter !== 'ALL' && board !== boardTypeFilter) return false;
+
+      if (boardSearch.trim()) {
+        const q = boardSearch.toLowerCase();
+        return (
+          item.company.name.toLowerCase().includes(q) ||
+          item.company.legalName.toLowerCase().includes(q) ||
+          (item.company.ticker && item.company.ticker.toLowerCase().includes(q)) ||
+          item.issue.registrarName.toLowerCase().includes(q) ||
+          item.issue.brlms.some((b) => b.toLowerCase().includes(q))
+        );
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const rA = boardStatusRank[a.issue.status] ?? 4;
+      const rB = boardStatusRank[b.issue.status] ?? 4;
+      if (rA !== rB) return rA - rB;
+      if (a.issue.status === 'OPEN' || a.issue.status === 'UPCOMING') {
+        return (a.issue.biddingStartDate || '9999-12-31').localeCompare(b.issue.biddingStartDate || '9999-12-31');
+      }
+      return (b.issue.listingDate || '0000-01-01').localeCompare(a.issue.listingDate || '0000-01-01');
+    })
+    .slice(0, boardEntriesLimit);
+
+  // Synchronize Screener Directory items with live lifecycle-resolved IPO statuses + include newly live-ingested IPOs
+  const masterBase = INDIAN_STOCK_MASTER_DIRECTORY.map((item) => {
+    const matched = ipos.find(
+      (i) =>
+        i.company.cin.toUpperCase() === item.cin.toUpperCase() ||
+        (i.company.ticker && i.company.ticker.toUpperCase() === item.ticker.toUpperCase())
+    );
+    if (!matched) return item;
+    const liveStatus = matched.issue.status;
+    const dynamicCategory: StockMasterItem['category'] =
+      liveStatus === 'UPCOMING' || liveStatus === 'OPEN'
+        ? 'UPCOMING_IPO'
+        : item.category === 'UPCOMING_IPO' && (liveStatus === 'LISTED' || liveStatus === 'CLOSED')
+        ? 'RECENT_IPO'
+        : item.category;
+    return {
+      ...item,
+      status: liveStatus === 'LISTED' ? ('LISTED' as const) : ('UPCOMING' as const),
+      displayStatus: liveStatus,
+      category: dynamicCategory,
+      cmp: matched.liveQuote?.cmp || item.cmp,
+      changePct: matched.liveQuote?.changePct ?? item.changePct,
+    };
+  });
+
+  const existingMasterKeys = new Set(
+    masterBase.flatMap((m) => [m.cin.toUpperCase(), m.ticker.toUpperCase()])
+  );
+  const liveInjectedMasterExtras: (StockMasterItem & { displayStatus?: string })[] = ipos
+    .filter(
+      (ipo) =>
+        (ipo.issue.status === 'OPEN' || ipo.issue.status === 'UPCOMING' || ipo.issue.status === 'CLOSED') &&
+        !existingMasterKeys.has(ipo.company.cin.toUpperCase()) &&
+        !(ipo.company.ticker && existingMasterKeys.has(ipo.company.ticker.toUpperCase()))
+    )
+    .map((ipo) => {
+      const upper = ipo.issue.priceBandHigh || 0;
+      const gmp = ipo.gmpQuotes[0]?.gmp || 0;
+      const gmpPct = upper > 0 ? Number(((gmp / upper) * 100).toFixed(1)) : 0;
+      const marketCapCr = ipo.liveQuote?.marketCapCr || Math.round((ipo.issue.totalIssueSizeCr || 200) * 3.5);
+      const isTba = !!ipo.issue.isPriceBandTba || upper <= 0;
+      return {
+        ticker: ipo.company.ticker || ipo.company.cin.slice(0, 10),
+        bseCode: ipo.issue.bseCode,
+        name: ipo.company.name,
+        legalName: ipo.company.legalName,
+        cin: ipo.company.cin,
+        industry: ipo.company.industry,
+        subIndustry: ipo.company.subIndustry,
+        category: ipo.issue.status === 'CLOSED' ? 'RECENT_IPO' : 'UPCOMING_IPO',
+        marketCapTier: marketCapCr >= 20000 ? 'LARGE_CAP' : marketCapCr >= 5000 ? 'MID_CAP' : 'SMALL_CAP',
+        status: ipo.issue.status === 'OPEN' ? 'OPEN' : 'UPCOMING',
+        displayStatus: ipo.issue.status,
+        exchange: ipo.issue.exchange,
+        priceBand: isTba ? 'TBA' : `₹${ipo.issue.priceBandLow} - ₹${upper}`,
+        cmp: upper,
+        changePct: gmpPct,
+        marketCapCr,
+        listingDate: ipo.issue.listingDate || 'TBA',
+        description: ipo.company.businessSummary,
+      };
+    });
+
+  const resolvedMasterStocks = [...liveInjectedMasterExtras, ...masterBase];
+
+  // Filter master directory items
+  const filteredMasterStocks = resolvedMasterStocks.filter((item) => {
+    if (screenerCategory === 'NIFTY_50' && item.category !== 'NIFTY_50') return false;
+    if (screenerCategory === 'RECENT_IPO' && item.category !== 'RECENT_IPO') return false;
+    if (screenerCategory === 'UPCOMING_IPO' && item.category !== 'UPCOMING_IPO') return false;
+    if (
+      screenerCategory === 'DEFENSE_CAPGOODS' &&
+      !item.industry.toLowerCase().includes('defense') &&
+      !item.industry.toLowerCase().includes('capital') &&
+      !item.industry.toLowerCase().includes('shipbuilding') &&
+      !item.subIndustry.toLowerCase().includes('defense') &&
+      !item.subIndustry.toLowerCase().includes('submarines') &&
+      !item.subIndustry.toLowerCase().includes('radar')
+    )
+      return false;
+    if (
+      screenerCategory === 'TECH_FINTECH' &&
+      !item.industry.toLowerCase().includes('technology') &&
+      !item.industry.toLowerCase().includes('fintech') &&
+      !item.industry.toLowerCase().includes('internet') &&
+      !item.industry.toLowerCase().includes('electronic') &&
+      !item.subIndustry.toLowerCase().includes('food delivery') &&
+      !item.subIndustry.toLowerCase().includes('cloud')
+    )
+      return false;
+    if (
+      screenerCategory === 'BANKING' &&
+      !item.industry.toLowerCase().includes('banking') &&
+      !item.industry.toLowerCase().includes('financial') &&
+      !item.subIndustry.toLowerCase().includes('bank') &&
+      !item.subIndustry.toLowerCase().includes('lending')
+    )
+      return false;
+
+    if (directorySearch.trim()) {
+      const q = directorySearch.toLowerCase();
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.legalName.toLowerCase().includes(q) ||
+        item.ticker.toLowerCase().includes(q) ||
+        (item.bseCode && item.bseCode.includes(q)) ||
+        item.industry.toLowerCase().includes(q) ||
+        item.subIndustry.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q)
+      );
+    }
+
+    return true;
+  });
+
+  // Filter primary IPO dossier cards
+  const filteredIPOs = ipos.filter((item) => {
+    if (ipoFilter === 'UPCOMING' && item.issue.status !== 'UPCOMING' && item.issue.status !== 'OPEN') return false;
+    if (ipoFilter === 'LISTED' && item.issue.status !== 'LISTED' && item.issue.status !== 'CLOSED') return false;
+    return true;
+  });
+
+  const openCount = ipos.filter((i) => i.issue.status === 'OPEN').length;
+  const upcomingCount = ipos.filter((i) => i.issue.status === 'UPCOMING').length;
+  const closedOrListedCount = ipos.filter((i) => i.issue.status === 'CLOSED' || i.issue.status === 'LISTED').length;
+
+  // Dynamic Hero Highlights derived directly from automated IST-resolved IPO lifecycle states
+  const shortHeroName = (name: string) =>
+    name.replace(/\s+(Limited|Ltd\.?|Private|Pvt\.?)$/i, '').trim();
+  const dynamicOpenNames = ipos.filter((i) => i.issue.status === 'OPEN').map((i) => shortHeroName(i.company.name));
+  const dynamicUpcomingNames = ipos.filter((i) => i.issue.status === 'UPCOMING').map((i) => shortHeroName(i.company.name));
+  const dynamicClosedNames = ipos.filter((i) => i.issue.status === 'CLOSED').map((i) => shortHeroName(i.company.name));
+  const dynamicRecentListedNames = [...ipos]
+    .filter((i) => i.issue.status === 'LISTED')
+    .sort((a, b) => (b.issue.listingDate || '').localeCompare(a.issue.listingDate || ''))
+    .slice(0, 8)
+    .map((i) => shortHeroName(i.company.name));
+
+  return (
+    <div className="space-y-6 pb-12">
+      {/* Dynamic Hero Banner with GPU Aurora Orbs, Energy Beam & Zero-Rerender Pointer Spotlight */}
+      <div
+        ref={heroRef}
+        onMouseMove={handleHeroMouseMove}
+        className={`hero-spotlight energy-beam relative rounded-2xl border p-6 sm:p-8 transition overflow-hidden ${
+          isDark
+            ? 'bg-gradient-to-br from-[#161E2F] via-[#242F49] to-[#541A2E] border-[#384358] shadow-2xl shadow-black/50'
+            : 'bg-gradient-to-br from-white via-[#FFF5F0] to-[#FFE1D4]/85 border-[#E9D7CF] shadow-md shadow-[#541A2E]/8'
+        }`}
+      >
+        {/* Lightweight GPU-composited drifting aurora blobs */}
+        <div
+          aria-hidden="true"
+          className={`aurora-orb-a pointer-events-none absolute -top-24 -right-16 h-80 w-80 rounded-full blur-3xl ${
+            isDark ? 'bg-[#B51A2B]/55' : 'bg-[#FFA586]/55'
+          }`}
+        />
+        <div
+          aria-hidden="true"
+          className={`aurora-orb-b pointer-events-none absolute -bottom-24 right-1/4 h-72 w-72 rounded-full blur-3xl ${
+            isDark ? 'bg-[#FFA586]/32' : 'bg-[#B51A2B]/18'
+          }`}
+        />
+        <div aria-hidden="true" className="hero-spotlight-glow" />
+
+        <div className="relative z-10 space-y-5">
+          <div className="max-w-4xl space-y-4">
+            <div
+              className={`inline-flex items-center gap-2 text-xs font-mono font-semibold tracking-wide ${
+                isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'
+              }`}
+            >
+              <Sparkles className={`h-3.5 w-3.5 ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`} />
+              <span>Indian Stock Market Equity &amp; IPO Research Terminal</span>
+            </div>
+
+            <h1
+              className={`font-display text-2xl sm:text-4xl font-extrabold tracking-tight leading-[1.15] ${
+                isDark ? 'headline-accent-dark' : 'headline-accent-light'
+              }`}
+            >
+              Live NSE/BSE IPO Tracker, GMP Watchboard &amp; Institutional RHP Models
+            </h1>
+
+            <p
+              className={`text-sm sm:text-[15px] leading-relaxed font-sans max-w-3xl ${
+                isDark ? 'text-slate-200/95' : 'text-[#384358]'
+              }`}
+            >
+              Track{' '}
+              {dynamicOpenNames.length > 0 && (
+                <>
+                  live open issues (
+                  <strong className={isDark ? 'text-[#FFA586] font-semibold' : 'text-[#B51A2B] font-semibold'}>
+                    {dynamicOpenNames.join(', ')}
+                  </strong>
+                  ),{' '}
+                </>
+              )}
+              {dynamicUpcomingNames.length > 0 && (
+                <>
+                  upcoming issues (
+                  <strong className={isDark ? 'text-white font-semibold' : 'text-[#541A2E] font-semibold'}>
+                    {dynamicUpcomingNames.join(', ')}
+                  </strong>
+                  ),{' '}
+                </>
+              )}
+              {dynamicClosedNames.length > 0 && (
+                <>
+                  awaiting allotment &amp; listing (
+                  <strong className={isDark ? 'text-[#FFA586]/90 font-semibold' : 'text-[#541A2E] font-semibold'}>
+                    {dynamicClosedNames.join(', ')}
+                  </strong>
+                  ),{' '}
+                </>
+              )}
+              recent listings (
+              <strong className={isDark ? 'text-white font-semibold' : 'text-[#161E2F] font-semibold'}>
+                {dynamicRecentListedNames.join(', ')}
+              </strong>
+              ), and benchmark NSE/BSE equities with 3-year Ind AS statements, DuPont ROE, and downloadable Excel models.
+            </p>
+
+            {/* Centralized Search Box */}
+            <div className="pt-1">
+              <IPOSearchBar ipos={ipos} onSelectIPO={onSelectIPO} onStockFetched={onStockFetched} autoFocus={false} />
+            </div>
+          </div>
+
+          {/* Interactive 3-Zone Quick-Filter Market Pulse Strip (Showcases all 6 palette swatches functionally) */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveMainSection('IPO_BOARD');
+                setBoardStatusFilter('OPEN');
+              }}
+              className={`dynamic-card text-left rounded-xl p-3.5 border transition flex items-center justify-between gap-3 ${
+                isDark
+                  ? 'bg-[#541A2E]/85 border-[#B51A2B] hover:bg-[#B51A2B]/90'
+                  : 'bg-[#B51A2B] border-[#541A2E]/30 text-white hover:bg-[#9E182A]'
+              }`}
+            >
+              <div>
+                <div className={`text-[11px] font-mono font-semibold uppercase tracking-wide ${isDark ? 'text-[#FFA586]' : 'text-[#FFD6C7]'}`}>
+                  Open For Bidding
+                </div>
+                <div className="font-display text-xl font-extrabold text-white tabular-nums mt-0.5">
+                  {openCount} Live {openCount === 1 ? 'IPO' : 'IPOs'}
+                </div>
+              </div>
+              <ChevronRight className="h-4 w-4 text-[#FFA586] shrink-0" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveMainSection('IPO_BOARD');
+                setBoardStatusFilter('UPCOMING');
+              }}
+              className={`dynamic-card text-left rounded-xl p-3.5 border transition flex items-center justify-between gap-3 ${
+                isDark
+                  ? 'bg-[#384358]/85 border-[#FFA586]/65 hover:border-[#FFA586]'
+                  : 'bg-[#FFA586] border-[#E0876A] text-[#161E2F] hover:bg-[#FF9673]'
+              }`}
+            >
+              <div>
+                <div className={`text-[11px] font-mono font-semibold uppercase tracking-wide ${isDark ? 'text-[#FFA586]' : 'text-[#541A2E]'}`}>
+                  Upcoming Pipeline
+                </div>
+                <div className={`font-display text-xl font-extrabold tabular-nums mt-0.5 ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
+                  {upcomingCount} Scheduled
+                </div>
+              </div>
+              <ChevronRight className={`h-4 w-4 shrink-0 ${isDark ? 'text-[#FFA586]' : 'text-[#541A2E]'}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveMainSection('IPO_BOARD');
+                setBoardStatusFilter('CLOSED');
+              }}
+              className={`dynamic-card text-left rounded-xl p-3.5 border transition flex items-center justify-between gap-3 ${
+                isDark
+                  ? 'bg-[#161E2F]/90 border-[#384358] hover:border-[#FFA586]/60'
+                  : 'bg-[#242F49] border-[#161E2F] text-white hover:bg-[#161E2F]'
+              }`}
+            >
+              <div>
+                <div className="text-[11px] font-mono font-semibold uppercase tracking-wide text-[#FFA586]">
+                  Listed &amp; Closed
+                </div>
+                <div className="font-display text-xl font-extrabold text-white tabular-nums mt-0.5">
+                  {closedOrListedCount} Tracked
+                </div>
+              </div>
+              <ChevronRight className="h-4 w-4 text-[#FFA586] shrink-0" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Mode Navigation */}
+      <div
+        className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3 ${
+          isDark ? 'border-[#384358]' : 'border-[#E9DCD6]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setActiveMainSection('IPO_BOARD')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+              activeMainSection === 'IPO_BOARD'
+                ? 'bg-gradient-to-r from-[#B51A2B] to-[#541A2E] text-white shadow-md shadow-[#541A2E]/40'
+                : isDark
+                ? 'bg-[#242F49] border border-[#384358] text-slate-200 hover:text-[#FFA586] hover:border-[#FFA586]/50'
+                : 'bg-white border border-[#E4D5CE] text-[#384358] hover:text-[#B51A2B] hover:border-[#FFA586] shadow-2xs'
+            }`}
+          >
+            <ListFilter className="h-4 w-4" />
+            <span>Upcoming, Live &amp; Past IPOs ({ipos.length})</span>
+          </button>
+
+          <button
+            onClick={() => setActiveMainSection('ALL_SCREENER')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+              activeMainSection === 'ALL_SCREENER'
+                ? 'bg-gradient-to-r from-[#B51A2B] to-[#541A2E] text-white shadow-md shadow-[#541A2E]/40'
+                : isDark
+                ? 'bg-[#242F49] border border-[#384358] text-slate-200 hover:text-[#FFA586] hover:border-[#FFA586]/50'
+                : 'bg-white border border-[#E4D5CE] text-[#384358] hover:text-[#B51A2B] hover:border-[#FFA586] shadow-2xs'
+            }`}
+          >
+            <Globe2 className="h-4 w-4" />
+            <span>Screener Directory ({INDIAN_STOCK_MASTER_DIRECTORY.length}+ Listed Equities)</span>
+          </button>
+
+          <button
+            onClick={() => setActiveMainSection('IPO_DOSSIERS')}
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+              activeMainSection === 'IPO_DOSSIERS'
+                ? 'bg-gradient-to-r from-[#B51A2B] to-[#541A2E] text-white shadow-md shadow-[#541A2E]/40'
+                : isDark
+                ? 'bg-[#242F49] border border-[#384358] text-slate-200 hover:text-[#FFA586] hover:border-[#FFA586]/50'
+                : 'bg-white border border-[#E4D5CE] text-[#384358] hover:text-[#B51A2B] hover:border-[#FFA586] shadow-2xs'
+            }`}
+          >
+            <Layers className="h-4 w-4" />
+            <span>Deep Dossier Cards ({ipos.length})</span>
+          </button>
+        </div>
+
+        <div
+          className={`flex items-center gap-2 text-xs font-mono ${isDark ? 'text-slate-300/80' : 'text-[#384358]'}`}
+          title="Statuses transition automatically at 00:00 IST from UPCOMING ➔ OPEN ➔ CLOSED (Allotment) ➔ LISTED based on official RHP bidding & T+3 listing dates."
+        >
+          <Clock className="h-3.5 w-3.5 text-[#FFA586]" />
+          <span>
+            Auto-Updated (IST {getCurrentISTDateString()}):{' '}
+            <span className={`font-bold ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>T+3 LIFECYCLE ACTIVE</span>
+          </span>
+        </div>
+      </div>
+
+      {/* SECTION 1: LIVE & UPCOMING IPO BOARD */}
+      {activeMainSection === 'IPO_BOARD' && (
+        <div
+          className={`energy-beam rounded-xl border overflow-hidden transition ${
+            isDark ? 'bg-[#242F49]/92 border-[#384358] shadow-xl shadow-black/35' : 'bg-white border-[#E9DCD6] shadow-sm'
+          }`}
+        >
+          {/* Board Header & Status/Board Filters */}
+          <div className={`p-4 sm:p-5 border-b space-y-4 ${isDark ? 'border-[#384358]' : 'border-[#F0E4DF]'}`}>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <ListFilter className={`h-4 w-4 ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`} />
+                <h2 className={`font-display text-base sm:text-lg font-bold tracking-tight ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
+                  Upcoming, Live and Past IPOs, Live GMP, Subscription &amp; Allotment Tracker
+                </h2>
+              </div>
+              <div className="flex items-center gap-2.5">
+                {lastLiveSyncAt && (
+                  <span className={`text-[11px] font-mono ${isDark ? 'text-emerald-400/90' : 'text-emerald-700'}`}>
+                    Auto-Synced{' '}
+                    {new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
+                      timeZone: 'Asia/Kolkata',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: true,
+                    })}{' '}
+                    IST
+                  </span>
+                )}
+                {onRefreshLive && (
+                  <button
+                    type="button"
+                    onClick={onRefreshLive}
+                    disabled={isSyncingLive}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition ${
+                      isDark
+                        ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-60'
+                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-60 shadow-2xs'
+                    }`}
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isSyncingLive ? 'animate-spin text-blue-500' : 'text-emerald-500'}`} />
+                    <span>{isSyncingLive ? 'Syncing...' : 'Refresh Live'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Status Tabs (Left) + Board Type Segmented Toggle (Right) */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className={`flex items-center gap-1 border-b sm:border-b-0 overflow-x-auto no-scrollbar`}>
+                {[
+                  { key: 'ALL', label: `All (${ipos.length})`, dot: 'bg-slate-400' },
+                  { key: 'OPEN', label: `Open (${openCount})`, dot: 'bg-emerald-500' },
+                  { key: 'UPCOMING', label: `Upcoming (${upcomingCount})`, dot: 'bg-amber-500' },
+                  { key: 'CLOSED', label: `Closed / Listed (${closedOrListedCount})`, dot: 'bg-rose-500' },
+                ].map((tab) => {
+                  const isActive = boardStatusFilter === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      onClick={() => setBoardStatusFilter(tab.key as any)}
+                      className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 whitespace-nowrap transition ${
+                        isActive
+                          ? isDark
+                            ? 'border-[#FFA586] text-[#FFA586]'
+                            : 'border-[#B51A2B] text-[#B51A2B]'
+                          : isDark
+                          ? 'border-transparent text-slate-300/75 hover:text-white'
+                          : 'border-transparent text-[#384358] hover:text-[#161E2F]'
+                      }`}
+                    >
+                      <span className={`h-2 w-2 rounded-full ${tab.dot}`} />
+                      <span>{tab.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Right Board Segmented Control (All | Mainboard | SME) */}
+              <div
+                className={`inline-flex rounded-lg border p-0.5 self-start sm:self-auto ${
+                  isDark ? 'bg-[#161E2F] border-[#384358]' : 'bg-[#F8F1ED] border-[#E4D5CE]'
+                }`}
+              >
+                {[
+                  { key: 'ALL', label: 'All' },
+                  { key: 'MAINBOARD', label: 'Mainboard' },
+                  { key: 'SME', label: 'SME' },
+                ].map((b) => (
+                  <button
+                    key={b.key}
+                    onClick={() => setBoardTypeFilter(b.key as any)}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold whitespace-nowrap transition ${
+                      boardTypeFilter === b.key
+                        ? 'bg-[#B51A2B] text-white shadow-xs'
+                        : isDark
+                        ? 'text-slate-300 hover:text-[#FFA586]'
+                        : 'text-[#384358] hover:text-[#161E2F]'
+                    }`}
+                  >
+                    {b.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Show Entries + Search Bar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <div className={`flex items-center gap-2 text-xs ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
+                <span>Show</span>
+                <select
+                  value={boardEntriesLimit}
+                  onChange={(e) => setBoardEntriesLimit(Number(e.target.value))}
+                  className={`rounded-md border px-2 py-1 text-xs font-mono focus:outline-none ${
+                    isDark ? 'bg-slate-800 border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-900'
+                  }`}
+                >
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+                <span>entries</span>
+              </div>
+
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                <span className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>Search:</span>
+                <div className="relative flex-1 sm:w-64">
+                  <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={boardSearch}
+                    onChange={(e) => setBoardSearch(e.target.value)}
+                    placeholder="Company, BRLM, registrar..."
+                    className={`w-full rounded-md pl-8 pr-3 py-1.5 text-xs border focus:outline-none focus:border-blue-500 ${
+                      isDark
+                        ? 'bg-slate-800 border-slate-700 text-white placeholder-slate-500'
+                        : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400'
+                    }`}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* ipopremium.in Institutional IPO Table */}
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left border-collapse">
+              <thead
+                className={`text-[11px] uppercase tracking-wider font-semibold border-b ${
+                  isDark
+                    ? 'bg-[#161E2F]/95 border-[#384358] text-[#FFA586]/90'
+                    : 'bg-[#F8F1ED] border-[#E9DCD6] text-[#541A2E]'
+                }`}
+              >
+                <tr>
+                  <th className="py-3.5 px-4">Company</th>
+                  <th className="py-3.5 px-3 text-right">
+                    Live GMP <span className={isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}>*</span>
+                  </th>
+                  <th className="py-3.5 px-3 text-right">Sub (x)</th>
+                  <th className="py-3.5 px-3">Open – Close</th>
+                  <th className="py-3.5 px-3 text-right">Price</th>
+                  <th className="py-3.5 px-3 text-right">Lot</th>
+                  <th className="py-3.5 px-3 text-right">Issue Size</th>
+                  <th className="py-3.5 px-3">Lead Managers</th>
+                  <th className="py-3.5 px-3">Allotment</th>
+                  <th className="py-3.5 px-3">Listing</th>
+                  <th className="py-3.5 px-4 text-right">Status / Check</th>
+                </tr>
+              </thead>
+              <tbody className={`divide-y ${isDark ? 'divide-[#384358]/60' : 'divide-[#F0E4DF]'}`}>
+                {filteredBoardIPOs.map((ipo) => {
+                  const isUpcomingOrOpen = ipo.issue.status === 'UPCOMING' || ipo.issue.status === 'OPEN';
+                  const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh === 0;
+                  const primaryGmpQuote = ipo.gmpQuotes[0];
+                  const latestGmp = primaryGmpQuote?.gmp ?? 0;
+                  const hasLiveGmpQuote = Boolean(primaryGmpQuote);
+                  const gmpPct = !isTba && ipo.issue.priceBandHigh > 0 ? (latestGmp / ipo.issue.priceBandHigh) * 100 : null;
+                  const overallSub =
+                    ipo.subscriptions.find(
+                      (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
+                    )?.multiplier || 0;
+                  const countdown = getCountdownLabel(ipo);
+                  const boardLabel = getBoardLabel(ipo);
+                  const primaryBrlm = ipo.issue.brlms[0] || 'SEBI Registered BRLM';
+                  const extraBrlmsCount = Math.max(0, ipo.issue.brlms.length - 1);
+
+                  return (
+                    <tr
+                      key={ipo.company.cin}
+                      onClick={() => onSelectIPO(ipo)}
+                      className={`cursor-pointer transition-colors duration-150 ${
+                        ipo.issue.status === 'OPEN'
+                          ? isDark
+                            ? 'bg-[#541A2E]/40 hover:bg-[#541A2E]/65'
+                            : 'bg-[#FFF0EA]/85 hover:bg-[#FFE4D9]'
+                          : isUpcomingOrOpen
+                          ? isDark
+                            ? 'bg-[#384358]/28 hover:bg-[#384358]/55'
+                            : 'bg-[#FFF8F5] hover:bg-[#FCEEE7]'
+                          : isDark
+                          ? 'hover:bg-[#384358]/40'
+                          : 'hover:bg-[#FAF3EF]'
+                      }`}
+                    >
+                      {/* Company + Mainboard/SME tag */}
+                      <td className="py-3.5 px-4 align-top min-w-[200px]">
+                        <div className={`font-bold text-xs sm:text-[13px] ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                          {ipo.company.name}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`inline-block text-[10px] font-medium px-2 py-0.5 rounded border ${
+                              isDark
+                                ? 'bg-slate-800 border-slate-700 text-slate-300'
+                                : 'bg-white border-slate-300 text-slate-600'
+                            }`}
+                          >
+                            {boardLabel}
+                          </span>
+                          {ipo.issue.status === 'OPEN' && (
+                            <span
+                              className={`inline-block text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                                isDark
+                                  ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300'
+                                  : 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                              }`}
+                            >
+                              OPEN NOW
+                            </span>
+                          )}
+                          {ipo.issue.status === 'CLOSED' && (
+                            <span
+                              className={`inline-block text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
+                                isDark
+                                  ? 'bg-purple-950/70 border-purple-800 text-purple-300'
+                                  : 'bg-purple-50 border-purple-200 text-purple-700'
+                              }`}
+                            >
+                              CLOSED
+                            </span>
+                          )}
+                          {ipo.liveQuote && ipo.issue.status === 'LISTED' && (
+                            <span
+                              className={`text-[10px] font-mono font-semibold tabular-nums ${
+                                ipo.liveQuote.listingReturnPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
+                              }`}
+                            >
+                              CMP ₹{ipo.liveQuote.cmp.toFixed(1)}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+
+                      {/* Live GMP */}
+                      <td className="py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap">
+                        {hasLiveGmpQuote ? (
+                          <div>
+                            <div
+                              className={`font-bold ${
+                                latestGmp > 0
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : latestGmp < 0
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : isDark
+                                  ? 'text-slate-300'
+                                  : 'text-slate-600'
+                              }`}
+                            >
+                              {latestGmp > 0 ? `+₹${latestGmp}` : latestGmp < 0 ? `-₹${Math.abs(latestGmp)}` : '₹0'}
+                            </div>
+                            {gmpPct !== null && (
+                              <div
+                                className={`text-[10px] ${
+                                  latestGmp > 0
+                                    ? 'text-emerald-600/90 dark:text-emerald-400/90'
+                                    : latestGmp < 0
+                                    ? 'text-rose-500'
+                                    : isDark
+                                    ? 'text-slate-400'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {latestGmp > 0 ? '+' : ''}
+                                {gmpPct.toFixed(1)}%
+                              </div>
+                            )}
+                            {primaryGmpQuote?.lastUpdated && (
+                              <div className={`text-[9px] mt-0.5 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                                {primaryGmpQuote.lastUpdated.replace(/^Live\s*•\s*/i, '')}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <span className={isDark ? 'text-slate-500' : 'text-slate-400'}>–</span>
+                        )}
+                      </td>
+
+                      {/* Live Subscription (x) */}
+                      <td className="py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap">
+                        {overallSub > 0 ? (
+                          <span
+                            className={`inline-block font-bold px-1.5 py-0.5 rounded text-[11px] ${
+                              overallSub >= 25
+                                ? isDark
+                                  ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/80'
+                                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : overallSub >= 1
+                                ? isDark
+                                  ? 'bg-blue-950/70 text-blue-300 border border-blue-800/80'
+                                  : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                : isDark
+                                ? 'bg-slate-800 text-slate-300 border border-slate-700'
+                                : 'bg-slate-100 text-slate-700 border border-slate-200'
+                            }`}
+                          >
+                            {overallSub.toFixed(2)}x
+                          </span>
+                        ) : (
+                          <span className={isDark ? 'text-slate-500' : 'text-slate-400'}>–</span>
+                        )}
+                      </td>
+
+                      {/* Open - Close + Countdown */}
+                      <td className="py-3.5 px-3 align-top whitespace-nowrap">
+                        <div className={`font-medium tabular-nums ${isDark ? 'text-slate-200' : 'text-slate-800'}`}>
+                          {ipo.issue.biddingStartDate || ipo.issue.biddingEndDate
+                            ? `${formatShortDate(ipo.issue.biddingStartDate)} – ${formatShortDate(ipo.issue.biddingEndDate)}`
+                            : 'Dates TBA'}
+                        </div>
+                        <div
+                          className={`text-[10px] mt-0.5 font-medium ${
+                            ipo.issue.status === 'OPEN'
+                              ? 'text-blue-600 dark:text-blue-400'
+                              : isUpcomingOrOpen
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : isDark
+                              ? 'text-slate-400'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {countdown}
+                        </div>
+                      </td>
+
+                      {/* Price */}
+                      <td
+                        className={`py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap ${
+                          isDark ? 'text-slate-200' : 'text-slate-800'
+                        }`}
+                      >
+                        {isTba
+                          ? '–'
+                          : ipo.issue.priceBandLow === ipo.issue.priceBandHigh
+                          ? `₹${ipo.issue.priceBandHigh}`
+                          : `₹${ipo.issue.priceBandLow}–${ipo.issue.priceBandHigh}`}
+                      </td>
+
+                      {/* Lot */}
+                      <td
+                        className={`py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap ${
+                          isDark ? 'text-slate-200' : 'text-slate-800'
+                        }`}
+                      >
+                        {ipo.issue.lotSize > 0 ? ipo.issue.lotSize.toLocaleString() : '–'}
+                      </td>
+
+                      {/* Issue Size */}
+                      <td
+                        className={`py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap ${
+                          isDark ? 'text-slate-200' : 'text-slate-800'
+                        }`}
+                      >
+                        {ipo.issue.totalIssueSizeCr > 0
+                          ? `₹${(ipo.issue.totalIssueSizeCr * scalar).toLocaleString()} ${currencyUnitLabelShort(unitLabel)}`
+                          : '–'}
+                      </td>
+
+                      {/* Lead Managers */}
+                      <td
+                        className="py-3.5 px-3 align-top max-w-[180px]"
+                        title={ipo.issue.brlms.join(', ')}
+                      >
+                        <div className={`font-medium truncate ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>{primaryBrlm}</div>
+                        {extraBrlmsCount > 0 && (
+                          <div className={`text-[10px] mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            +{extraBrlmsCount} more
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Allotment */}
+                      <td
+                        className={`py-3.5 px-3 align-top tabular-nums whitespace-nowrap ${
+                          isDark ? 'text-slate-300' : 'text-slate-700'
+                        }`}
+                      >
+                        {formatShortDate(ipo.issue.allotmentDate || ipo.issue.biddingEndDate)}
+                      </td>
+
+                      {/* Listing */}
+                      <td
+                        className={`py-3.5 px-3 align-top tabular-nums whitespace-nowrap ${
+                          isDark ? 'text-slate-300' : 'text-slate-700'
+                        }`}
+                      >
+                        {formatShortDate(ipo.issue.listingDate)}
+                      </td>
+
+                      {/* Check Allotment & Set Price Alert Actions */}
+                      <td className="py-3.5 px-4 text-right align-top whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {ipo.issue.status === 'LISTED' && (() => {
+                            const rowAlerts = getAlertsForCin(ipo.company.cin);
+                            const hasTriggered = rowAlerts.some((a) => a.status === 'TRIGGERED');
+                            return (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openAlertModal(ipo, 'CREATE');
+                                }}
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap transition ${
+                                  hasTriggered
+                                    ? isDark
+                                      ? 'bg-amber-950/70 border-amber-500 text-amber-300'
+                                      : 'bg-amber-50 border-amber-400 text-amber-800'
+                                    : rowAlerts.length > 0
+                                    ? isDark
+                                      ? 'bg-blue-950/60 border-blue-700 text-blue-300 hover:bg-blue-900/60'
+                                      : 'bg-blue-50 border-blue-300 text-blue-700 hover:bg-blue-100'
+                                    : isDark
+                                    ? 'bg-slate-800 border-slate-700 text-amber-300 hover:bg-amber-950/60 hover:border-amber-600'
+                                    : 'bg-white border-slate-300 text-amber-700 hover:bg-amber-50 hover:border-amber-400 shadow-2xs'
+                                }`}
+                                title="Set target entry/exit price alert"
+                              >
+                                {hasTriggered ? (
+                                  <BellRing className="h-3 w-3 animate-pulse" />
+                                ) : (
+                                  <Bell className="h-3 w-3" />
+                                )}
+                                <span>Alert{rowAlerts.length > 0 ? ` (${rowAlerts.length})` : ''}</span>
+                              </button>
+                            );
+                          })()}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (onOpenAllotmentChecker) {
+                                onOpenAllotmentChecker(ipo.company.cin);
+                              } else {
+                                onSelectIPO(ipo);
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap transition ${
+                              isDark
+                                ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-blue-600 hover:border-blue-500 hover:text-white'
+                                : 'bg-white border-slate-300 text-slate-700 hover:bg-blue-50 hover:border-blue-400 hover:text-blue-700 shadow-2xs'
+                            }`}
+                          >
+                            <Search className="h-3 w-3" />
+                            <span>Check</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+
+            {filteredBoardIPOs.length === 0 && (
+              <div className="p-10 text-center text-xs text-slate-500">
+                No IPOs match the active status, board, or search filter.
+              </div>
+            )}
+          </div>
+
+          {/* Footnote disclaimer */}
+          <div
+            className={`px-4 py-2.5 border-t text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+              isDark ? 'bg-[#161E2F]/90 border-[#384358] text-slate-300/80' : 'bg-[#F8F1ED] border-[#E9DCD6] text-[#384358]'
+            }`}
+          >
+            <span>
+              * Live GMP reflects indicative unofficial grey market indicators for educational reference only — never exchange-verified by NSE/BSE/SEBI.
+            </span>
+            <span className="font-mono whitespace-nowrap">
+              Showing {filteredBoardIPOs.length} of {ipos.length} tracked IPOs
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 2: SCREENER DIRECTORY (ALL INDIAN EQUITIES) */}
+      {activeMainSection === 'ALL_SCREENER' && (
+        <div className="space-y-6">
+          <div
+            className={`p-4 rounded-xl border flex flex-col md:flex-row md:items-center justify-between gap-3 ${
+              isDark ? 'bg-[#242F49]/95 border-[#384358]' : 'bg-white border-[#E9DCD6] shadow-xs'
+            }`}
+          >
+            <div className="flex flex-wrap gap-1.5 text-xs font-medium">
+              {[
+                { key: 'ALL', label: `All Equities (${INDIAN_STOCK_MASTER_DIRECTORY.length})` },
+                { key: 'NIFTY_50', label: 'NIFTY 50 Bluechips' },
+                { key: 'RECENT_IPO', label: 'Recent IPOs' },
+                { key: 'UPCOMING_IPO', label: 'Upcoming & Open IPOs' },
+                { key: 'DEFENSE_CAPGOODS', label: 'Defense & Industrials' },
+                { key: 'TECH_FINTECH', label: 'Tech & FinTech' },
+                { key: 'BANKING', label: 'Banking & NBFCs' },
+              ].map((tab) => (
+                <button
+                  key={tab.key}
+                  onClick={() => setScreenerCategory(tab.key as any)}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-mono whitespace-nowrap transition ${
+                    screenerCategory === tab.key
+                      ? 'bg-[#B51A2B] text-white font-bold shadow-xs'
+                      : isDark
+                      ? 'bg-[#161E2F] text-slate-200 hover:text-[#FFA586] hover:bg-[#384358]'
+                      : 'bg-[#F8F1ED] text-[#384358] hover:text-[#B51A2B] hover:bg-[#F2E4DD]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative min-w-[240px]">
+              <Search
+                className={`absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 pointer-events-none ${
+                  isDark ? 'text-slate-400' : 'text-slate-500'
+                }`}
+              />
+              <input
+                type="text"
+                value={directorySearch}
+                onChange={(e) => setDirectorySearch(e.target.value)}
+                placeholder="Filter by name, ticker, sector..."
+                className={`w-full rounded-lg pl-9 pr-3 py-1.5 text-xs focus:outline-none transition ${
+                  isDark
+                    ? 'bg-[#161E2F] border border-[#384358] text-white placeholder-slate-400 focus:border-[#FFA586]'
+                    : 'bg-[#FBF7F5] border border-[#DFCEC7] text-[#161E2F] placeholder-slate-400 focus:border-[#B51A2B]'
+                }`}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {filteredMasterStocks.map((stock) => {
+              const isPos = stock.changePct >= 0;
+
+              return (
+                <div
+                  key={stock.ticker}
+                  onClick={() => handleSelectMasterStock(stock)}
+                  className={`dynamic-card border rounded-xl p-5 cursor-pointer flex flex-col justify-between group space-y-3.5 ${
+                    isDark
+                      ? 'bg-[#242F49]/92 border-[#384358] hover:border-[#FFA586]/65'
+                      : 'bg-white border-[#E9DCD6] hover:border-[#B51A2B]/55'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <h2
+                          className={`font-display text-base font-bold transition ${
+                            isDark ? 'text-white group-hover:text-[#FFA586]' : 'text-[#161E2F] group-hover:text-[#B51A2B]'
+                          }`}
+                        >
+                          {stock.name}
+                        </h2>
+                        <p className={`text-[11px] font-sans ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                          {stock.industry}
+                        </p>
+                      </div>
+
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold whitespace-nowrap ${
+                          (stock as any).displayStatus === 'OPEN'
+                            ? isDark
+                              ? 'bg-blue-950 text-blue-300 border border-blue-800'
+                              : 'bg-blue-50 text-blue-700 border border-blue-200'
+                            : (stock as any).displayStatus === 'CLOSED'
+                            ? isDark
+                              ? 'bg-purple-950 text-purple-300 border border-purple-800'
+                              : 'bg-purple-50 text-purple-700 border border-purple-200'
+                            : stock.status === 'LISTED'
+                            ? isDark
+                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : isDark
+                            ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                            : 'bg-amber-50 text-amber-700 border border-amber-200'
+                        }`}
+                      >
+                        {(stock as any).displayStatus || stock.status}
+                      </span>
+                    </div>
+
+                    <div
+                      className={`mt-3 p-3 rounded-lg border text-xs font-mono ${
+                        isDark ? 'bg-slate-800/60 border-slate-700/70' : 'bg-slate-50 border-slate-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                              isDark
+                                ? 'bg-slate-800 text-blue-300 border border-slate-700'
+                                : 'bg-blue-50 text-blue-700 border border-blue-200'
+                            }`}
+                          >
+                            NSE: {stock.ticker}
+                          </span>
+                          {stock.bseCode && (
+                            <span
+                              className={`px-1.5 py-0.2 rounded text-[10px] ${
+                                isDark
+                                  ? 'bg-slate-800 text-slate-400 border border-slate-700'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
+                              }`}
+                            >
+                              BSE: {stock.bseCode}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`text-[10px] font-bold tabular-nums ${isPos ? 'text-emerald-500' : 'text-rose-500'}`}>
+                          {isPos ? '+' : ''}
+                          {stock.changePct.toFixed(2)}%
+                        </span>
+                      </div>
+
+                      <div className="flex items-baseline justify-between">
+                        <div>
+                          <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            {stock.status === 'LISTED' ? 'Live Price' : 'Offer Price Band'}
+                          </span>
+                          <span className={`text-base font-extrabold tabular-nums ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                            {stock.cmp > 0 ? `₹${stock.cmp.toLocaleString()}` : stock.priceBand || 'TBA'}
+                          </span>
+                        </div>
+
+                        <div className="text-right">
+                          <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            Market Cap
+                          </span>
+                          <span className="text-xs font-bold text-blue-600 dark:text-blue-400 tabular-nums">
+                            ₹{Math.round(stock.marketCapCr).toLocaleString()} Cr
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <p
+                      className={`text-[11px] mt-2.5 line-clamp-2 leading-relaxed ${
+                        isDark ? 'text-slate-400' : 'text-slate-600'
+                      }`}
+                    >
+                      {stock.description}
+                    </p>
+                  </div>
+
+                  <div
+                    className={`pt-3 border-t flex items-center justify-between text-xs ${
+                      isDark ? 'border-slate-800/80' : 'border-slate-100'
+                    }`}
+                  >
+                    <span className={`text-[10px] font-mono ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                      {stock.subIndustry}
+                    </span>
+
+                    <div className="flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 group-hover:translate-x-1 transition text-xs">
+                      <span>Open Terminal</span>
+                      <ChevronRight className="h-4 w-4" />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {filteredMasterStocks.length === 0 && (
+            <div
+              className={`p-12 text-center rounded-xl border ${
+                isDark ? 'bg-slate-900 border-slate-800 text-slate-400' : 'bg-white border-slate-200 text-slate-600'
+              }`}
+            >
+              <Building2 className="h-10 w-10 mx-auto mb-3 opacity-40" />
+              <h3 className={`text-sm font-bold ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                No matching company in this filter
+              </h3>
+              <p className="text-xs mt-1">
+                Try clearing search terms or use the top search bar to fetch any NSE/BSE listed stock live!
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* SECTION 3: PRIMARY IPO DOSSIER CARDS */}
+      {activeMainSection === 'IPO_DOSSIERS' && (
+        <div className="space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex gap-2">
+              {[
+                { key: 'ALL', label: `All Issues (${ipos.length})` },
+                { key: 'UPCOMING', label: `Upcoming & Open (${upcomingCount + openCount})` },
+                { key: 'LISTED', label: `Closed & Listed (${closedOrListedCount})` },
+              ].map((tab) => (
+                <button
+                  key={tab.key}
+                  onClick={() => setIpoFilter(tab.key as any)}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-mono whitespace-nowrap transition ${
+                    ipoFilter === tab.key
+                      ? 'bg-[#B51A2B] text-white font-bold shadow-xs'
+                      : isDark
+                      ? 'bg-[#242F49] border border-[#384358] text-slate-200 hover:text-[#FFA586]'
+                      : 'bg-white border border-[#E9DCD6] text-[#384358] hover:text-[#B51A2B]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <span className={`text-xs font-mono ${isDark ? 'text-slate-300/80' : 'text-[#384358]'}`}>
+              Showing {filteredIPOs.length} verified issue prospectuses
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {filteredIPOs.map((ipo) => {
+              const qibSub =
+                ipo.subscriptions.find((s) => s.category.includes('QIB') || s.category.includes('Qualified'))
+                  ?.multiplier || 0;
+              const latestGmp = ipo.gmpQuotes[0]?.gmp || 0;
+              const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh === 0;
+              const gmpPremiumPct = !isTba && ipo.issue.priceBandHigh > 0 ? (latestGmp / ipo.issue.priceBandHigh) * 100 : null;
+              const latestFs = ipo.financials[ipo.financials.length - 1];
+              const roe = latestFs && latestFs.netWorth ? (latestFs.pat / latestFs.netWorth) * 100 : 0;
+              const isUpcoming = ipo.issue.status === 'UPCOMING' || ipo.issue.status === 'OPEN';
+
+              return (
+                <div
+                  key={ipo.company.cin}
+                  onClick={() => onSelectIPO(ipo)}
+                  className={`dynamic-card border rounded-xl p-5 cursor-pointer flex flex-col justify-between group space-y-4 ${
+                    isDark
+                      ? 'bg-[#242F49]/92 border-[#384358] hover:border-[#FFA586]/65'
+                      : 'bg-white border-[#E9DCD6] hover:border-[#B51A2B]/55'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2 mb-2">
+                      <div>
+                        <h2
+                          className={`font-display text-base font-bold transition ${
+                            isDark ? 'text-white group-hover:text-[#FFA586]' : 'text-[#161E2F] group-hover:text-[#B51A2B]'
+                          }`}
+                        >
+                          {ipo.company.name}
+                        </h2>
+                        <p className={`text-[11px] font-sans mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                          {ipo.company.industry}
+                        </p>
+                      </div>
+
+                      <span
+                        className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold whitespace-nowrap ${
+                          ipo.issue.status === 'LISTED'
+                            ? isDark
+                              ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : ipo.issue.status === 'OPEN'
+                            ? 'bg-blue-950 text-blue-400 border border-blue-800'
+                            : ipo.issue.status === 'CLOSED'
+                            ? isDark
+                              ? 'bg-purple-950 text-purple-300 border border-purple-800'
+                              : 'bg-purple-50 text-purple-700 border border-purple-200'
+                            : isDark
+                            ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                            : 'bg-amber-50 text-amber-700 border border-amber-200'
+                        }`}
+                      >
+                        {ipo.issue.status}
+                      </span>
+                    </div>
+
+                    {ipo.liveQuote && ipo.issue.status === 'LISTED' ? (
+                      <div
+                        className={`p-2.5 rounded-lg border text-xs font-mono mb-3 ${
+                          isDark ? 'bg-slate-800/60 border-slate-700/70' : 'bg-slate-100/90 border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] text-emerald-500 font-bold uppercase truncate">
+                            Live CMP ({ipo.liveQuote.exchangeName || 'NSE'}: {ipo.liveQuote.exchangeSymbol || ipo.company.ticker || 'LISTED'})
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-[10px] text-blue-600 dark:text-blue-400 font-bold tabular-nums">
+                              IPO: {ipo.liveQuote.listingReturnPct >= 0 ? '+' : ''}
+                              {ipo.liveQuote.listingReturnPct.toFixed(1)}%
+                            </span>
+                            {(() => {
+                              const cardAlerts = getAlertsForCin(ipo.company.cin);
+                              const hasHit = cardAlerts.some((a) => a.status === 'TRIGGERED');
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openAlertModal(ipo, 'CREATE');
+                                  }}
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-semibold transition ${
+                                    hasHit
+                                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                                      : cardAlerts.length > 0
+                                      ? isDark
+                                        ? 'bg-amber-950/60 text-amber-300 border-amber-700'
+                                        : 'bg-amber-50 text-amber-800 border-amber-300'
+                                      : isDark
+                                      ? 'bg-slate-900/80 text-amber-400 border-slate-700 hover:border-amber-500'
+                                      : 'bg-white text-amber-700 border-slate-300 hover:border-amber-400'
+                                  }`}
+                                  title="Set target entry/exit price alert"
+                                >
+                                  {hasHit ? <BellRing className="h-2.5 w-2.5" /> : <Bell className="h-2.5 w-2.5" />}
+                                  <span>{cardAlerts.length > 0 ? cardAlerts.length : 'Alert'}</span>
+                                </button>
+                              );
+                            })()}
+                          </div>
+                        </div>
+                        <div className="flex items-baseline justify-between mt-1 tabular-nums">
+                          <span className={`text-base font-extrabold ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                            ₹{ipo.liveQuote.cmp.toFixed(2)}
+                          </span>
+                          <span
+                            className={`text-xs font-bold ${
+                              ipo.liveQuote.change >= 0 ? 'text-emerald-500' : 'text-rose-500'
+                            }`}
+                          >
+                            {ipo.liveQuote.change >= 0 ? '+' : ''}
+                            {ipo.liveQuote.change.toFixed(2)} ({ipo.liveQuote.change >= 0 ? '+' : ''}
+                            {ipo.liveQuote.changePct.toFixed(2)}%)
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className={`grid grid-cols-2 gap-2 p-2.5 rounded-lg border text-xs font-mono mb-3 ${
+                          isDark ? 'bg-slate-800/50 border-slate-800' : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <div>
+                          <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            Price Band
+                          </span>
+                          <span className={`font-bold tabular-nums ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                            {isTba ? 'TBA' : `₹${ipo.issue.priceBandLow} - ₹${ipo.issue.priceBandHigh}`}
+                          </span>
+                        </div>
+                        <div>
+                          <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            Issue Size
+                          </span>
+                          <span className="text-blue-600 dark:text-blue-400 font-bold tabular-nums">
+                            {ipo.issue.totalIssueSizeCr > 0
+                              ? `₹${(ipo.issue.totalIssueSizeCr * scalar).toLocaleString()} ${unitLabel}`
+                              : `${ipo.issue.ofsSharesCr} Cr Shares OFS`}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex justify-between items-center">
+                        <span className={isDark ? 'text-slate-400' : 'text-slate-500'}>Structure:</span>
+                        <span
+                          className={`font-mono text-[11px] font-medium ${
+                            isDark ? 'text-slate-200' : 'text-slate-700'
+                          }`}
+                        >
+                          {ipo.issue.freshIssueAmountCr === 0
+                            ? '100% OFS (₹0 Fresh)'
+                            : `Fresh: ₹${ipo.issue.freshIssueAmountCr} Cr | OFS: ₹${ipo.issue.ofsAmountCr} Cr`}
+                        </span>
+                      </div>
+
+                      <div className="flex justify-between items-center">
+                        <span className={isDark ? 'text-slate-400' : 'text-slate-500'}>
+                          {isUpcoming ? 'Bidding Dates:' : 'Institutional QIB Bids:'}
+                        </span>
+                        <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                          {isUpcoming
+                            ? `${formatShortDate(ipo.issue.biddingStartDate)} – ${formatShortDate(ipo.issue.biddingEndDate)}`
+                            : `${qibSub}x`}
+                        </span>
+                      </div>
+
+                      <div className="flex justify-between items-center">
+                        <span className={isDark ? 'text-slate-400' : 'text-slate-500'}>Latest Restated ROE:</span>
+                        <span className={`font-mono font-bold tabular-nums ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                          {roe.toFixed(2)}%
+                        </span>
+                      </div>
+
+                      <div className="flex justify-between items-center">
+                        <span className={isDark ? 'text-slate-400' : 'text-slate-500'}>Reported Unofficial GMP:</span>
+                        <span className={`font-mono font-bold tabular-nums ${
+                          latestGmp < 0
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-emerald-600 dark:text-emerald-400'
+                        }`}>
+                          {latestGmp >= 0 ? '+' : '-'}₹{Math.abs(latestGmp)}
+                          {gmpPremiumPct !== null
+                            ? ` (${gmpPremiumPct >= 0 ? '+' : ''}${gmpPremiumPct.toFixed(1)}%)`
+                            : ' (Band TBA)'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    className={`pt-3 border-t flex items-center justify-between ${
+                      isDark ? 'border-slate-800/80' : 'border-slate-100'
+                    }`}
+                  >
+                    <div
+                      className={`flex items-center gap-1.5 text-[11px] font-mono ${
+                        isDark ? 'text-slate-400' : 'text-slate-500'
+                      }`}
+                    >
+                      <Award className="h-3.5 w-3.5 text-purple-500 dark:text-purple-400" />
+                      <span>
+                        Score:{' '}
+                        <strong className={isDark ? 'text-white' : 'text-slate-900'}>
+                          {ipo.scorecard.totalScore}/100
+                        </strong>
+                      </span>
+                    </div>
+
+                    <div className={`flex items-center gap-1 text-xs font-semibold group-hover:translate-x-1 transition ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>
+                      <span>Open Terminal</span>
+                      <ChevronRight className="h-4 w-4" />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+function currencyUnitLabelShort(unitLabel: string): string {
+  return unitLabel.includes('Lakh') ? 'L' : 'cr';
+}
