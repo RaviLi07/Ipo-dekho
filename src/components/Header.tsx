@@ -33,7 +33,7 @@ interface HeaderProps {
   currencyUnit: 'CR' | 'LAKH';
   setCurrencyUnit: (unit: 'CR' | 'LAKH') => void;
   onIPOUploaded?: (newIpo: IPORecord) => void;
-  onSyncCompleted?: () => void;
+  onSyncCompleted?: (syncedData?: IPORecord[], syncedAt?: string) => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -87,7 +87,7 @@ export const Header: React.FC<HeaderProps> = ({
       const data = await res.json();
       if (data.success) {
         setSyncToast(data.message || 'Live synchronization with NSE/BSE & Grey Market complete!');
-        if (onSyncCompleted) onSyncCompleted();
+        if (onSyncCompleted) onSyncCompleted(data.data, data.syncTimestamp);
         setTimeout(() => setSyncToast(null), 4000);
       }
     } catch (err) {

@@ -19,7 +19,8 @@ import {
   BellRing,
   RefreshCw,
 } from 'lucide-react';
-import { getCurrentISTDateString } from '../services/ipoLifecycleEngine';
+import { getCurrentISTClock, getLiveCountdownLabel } from '../services/ipoLifecycleEngine';
+import type { LiveCellDelta } from '../App';
 
 interface HomePageProps {
   ipos: IPORecord[];
@@ -30,6 +31,8 @@ interface HomePageProps {
   unitLabel: string;
   lastLiveSyncAt?: string;
   isSyncingLive?: boolean;
+  nowTick?: number;
+  liveDeltaMap?: Record<string, LiveCellDelta>;
   onRefreshLive?: () => void;
 }
 
@@ -45,41 +48,9 @@ function formatShortDate(dateStr?: string): string {
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 }
 
-function getCountdownLabel(ipo: IPORecord, referenceDate: Date = new Date()): string {
-  const parseUtc = (s?: string) => {
-    if (!s) return null;
-    const p = s.split('-');
-    if (p.length !== 3) return null;
-    return Date.UTC(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
-  };
-  const istTodayStr = getCurrentISTDateString(referenceDate);
-  const todayUtc = parseUtc(istTodayStr) ?? Date.UTC(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
-
-  const startUtc = parseUtc(ipo.issue.biddingStartDate);
-  const endUtc = parseUtc(ipo.issue.biddingEndDate);
-  const allotUtc = parseUtc(ipo.issue.allotmentDate);
-  const listUtc = parseUtc(ipo.issue.listingDate);
-
-  if (ipo.issue.status === 'LISTED' || (listUtc !== null && todayUtc >= listUtc)) {
-    return 'Listed';
-  }
-  if (ipo.issue.status === 'OPEN' && endUtc !== null) {
-    const days = Math.max(0, Math.round((endUtc - todayUtc) / 86400000));
-    return days === 0 ? 'Closes today' : `Closes in ${days} day${days === 1 ? '' : 's'}`;
-  }
-  if (ipo.issue.status === 'CLOSED') {
-    if (allotUtc !== null && todayUtc === allotUtc) return 'Allotment today';
-    if (listUtc !== null) {
-      const days = Math.max(0, Math.round((listUtc - todayUtc) / 86400000));
-      return days === 0 ? 'Lists today' : `Lists in ${days} day${days === 1 ? '' : 's'}`;
-    }
-    return 'Closed';
-  }
-  if (startUtc !== null && todayUtc < startUtc) {
-    const days = Math.max(1, Math.round((startUtc - todayUtc) / 86400000));
-    return `Opens in ${days} day${days === 1 ? '' : 's'}`;
-  }
-  return ipo.issue.status;
+function formatShortSubTime(raw?: string): string {
+  if (!raw) return '';
+  return raw.replace(/-20\d{2}/g, '').replace(/\s+IST$/i, '').trim();
 }
 
 function getBoardCategory(ipo: IPORecord): 'MAINBOARD' | 'SME' {
@@ -105,12 +76,16 @@ export const HomePage: React.FC<HomePageProps> = ({
   unitLabel,
   lastLiveSyncAt,
   isSyncingLive,
+  nowTick,
+  liveDeltaMap = {},
   onRefreshLive,
 }) => {
   const { isDark } = useTheme();
   const { openAlertModal, getAlertsForCin } = usePriceAlerts();
   const heroRef = useRef<HTMLDivElement>(null);
   const rafRef = useRef<number | null>(null);
+  const nowDate = nowTick ? new Date(nowTick) : new Date();
+  const istClock = getCurrentISTClock(nowDate);
 
   // Zero-rerender GPU cursor spotlight on hero banner
   const handleHeroMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
@@ -555,12 +530,12 @@ export const HomePage: React.FC<HomePageProps> = ({
 
         <div
           className={`flex items-center gap-2 text-xs font-mono ${isDark ? 'text-slate-300/80' : 'text-[#384358]'}`}
-          title="Statuses transition automatically at 00:00 IST from UPCOMING ➔ OPEN ➔ CLOSED (Allotment) ➔ LISTED based on official RHP bidding & T+3 listing dates."
+          title="Statuses transition automatically per official SEBI/NSE/BSE IST market hours: 10:00 AM IST open/listing & 5:00 PM IST bidding close, with 30-second live primary & secondary market sync."
         >
           <Clock className="h-3.5 w-3.5 text-[#FFA586]" />
           <span>
-            Auto-Updated (IST {getCurrentISTDateString()}):{' '}
-            <span className={`font-bold ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>T+3 LIFECYCLE ACTIVE</span>
+            IST {istClock.dateStr} • {istClock.formattedTime} —{' '}
+            <span className={`font-bold ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>AUTO-SYNC 30s</span>
           </span>
         </div>
       </div>
@@ -584,11 +559,12 @@ export const HomePage: React.FC<HomePageProps> = ({
               <div className="flex items-center gap-2.5">
                 {lastLiveSyncAt && (
                   <span className={`text-[11px] font-mono ${isDark ? 'text-emerald-400/90' : 'text-emerald-700'}`}>
-                    Auto-Synced{' '}
+                    Synced{' '}
                     {new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
                       timeZone: 'Asia/Kolkata',
                       hour: '2-digit',
                       minute: '2-digit',
+                      second: '2-digit',
                       hour12: true,
                     })}{' '}
                     IST
@@ -747,10 +723,20 @@ export const HomePage: React.FC<HomePageProps> = ({
                     ipo.subscriptions.find(
                       (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
                     )?.multiplier || 0;
-                  const countdown = getCountdownLabel(ipo);
+                  const qibSub =
+                    ipo.subscriptions.find(
+                      (s) => s.category.toLowerCase().includes('qib') || s.category.toLowerCase().includes('qualified')
+                    )?.multiplier || 0;
+                  const retailSub =
+                    ipo.subscriptions.find(
+                      (s) => s.category.toLowerCase().includes('retail') || s.category.toLowerCase().includes('rii')
+                    )?.multiplier || 0;
+                  const countdown = getLiveCountdownLabel(ipo, nowDate);
+                  const delta = liveDeltaMap[ipo.company.cin.toUpperCase()];
                   const boardLabel = getBoardLabel(ipo);
                   const primaryBrlm = ipo.issue.brlms[0] || 'SEBI Registered BRLM';
                   const extraBrlmsCount = Math.max(0, ipo.issue.brlms.length - 1);
+                  const shortSubTime = formatShortSubTime(ipo.issue.subscriptionUpdatedAt);
 
                   return (
                     <tr
@@ -809,8 +795,14 @@ export const HomePage: React.FC<HomePageProps> = ({
                           )}
                           {ipo.liveQuote && ipo.issue.status === 'LISTED' && (
                             <span
-                              className={`text-[10px] font-mono font-semibold tabular-nums ${
-                                ipo.liveQuote.listingReturnPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'
+                              className={`text-[10px] font-mono font-semibold tabular-nums rounded px-1 transition-colors ${
+                                delta?.cmpDir === 'up'
+                                  ? 'bg-emerald-500/20 text-emerald-400'
+                                  : delta?.cmpDir === 'down'
+                                  ? 'bg-rose-500/20 text-rose-400'
+                                  : ipo.liveQuote.listingReturnPct >= 0
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-rose-500'
                               }`}
                             >
                               CMP ₹{ipo.liveQuote.cmp.toFixed(1)}
@@ -820,11 +812,19 @@ export const HomePage: React.FC<HomePageProps> = ({
                       </td>
 
                       {/* Live GMP */}
-                      <td className="py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap">
+                      <td
+                        className={`py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap transition-colors ${
+                          delta?.gmpDir === 'up'
+                            ? 'bg-emerald-500/15'
+                            : delta?.gmpDir === 'down'
+                            ? 'bg-rose-500/15'
+                            : ''
+                        }`}
+                      >
                         {hasLiveGmpQuote ? (
                           <div>
                             <div
-                              className={`font-bold ${
+                              className={`font-bold inline-flex items-center justify-end gap-0.5 ${
                                 latestGmp > 0
                                   ? 'text-emerald-600 dark:text-emerald-400'
                                   : latestGmp < 0
@@ -834,7 +834,19 @@ export const HomePage: React.FC<HomePageProps> = ({
                                   : 'text-slate-600'
                               }`}
                             >
-                              {latestGmp > 0 ? `+₹${latestGmp}` : latestGmp < 0 ? `-₹${Math.abs(latestGmp)}` : '₹0'}
+                              <span>
+                                {latestGmp > 0 ? `+₹${latestGmp}` : latestGmp < 0 ? `-₹${Math.abs(latestGmp)}` : '₹0'}
+                              </span>
+                              {ipo.issue.gmpTrend === 'UP' && (
+                                <span className="text-[10px] text-emerald-500" title="GMP trending up">
+                                  ↑
+                                </span>
+                              )}
+                              {ipo.issue.gmpTrend === 'DOWN' && (
+                                <span className="text-[10px] text-rose-500" title="GMP trending down">
+                                  ↓
+                                </span>
+                              )}
                             </div>
                             {gmpPct !== null && (
                               <div
@@ -850,6 +862,11 @@ export const HomePage: React.FC<HomePageProps> = ({
                               >
                                 {latestGmp > 0 ? '+' : ''}
                                 {gmpPct.toFixed(1)}%
+                                {ipo.issue.gmpRange && ipo.issue.gmpRange.high > ipo.issue.gmpRange.low && (
+                                  <span className={`ml-1 text-[9px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                                    (₹{ipo.issue.gmpRange.low}–{ipo.issue.gmpRange.high})
+                                  </span>
+                                )}
                               </div>
                             )}
                             {primaryGmpQuote?.lastUpdated && (
@@ -864,25 +881,47 @@ export const HomePage: React.FC<HomePageProps> = ({
                       </td>
 
                       {/* Live Subscription (x) */}
-                      <td className="py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap">
+                      <td
+                        className={`py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap transition-colors ${
+                          delta?.subDir === 'up'
+                            ? 'bg-emerald-500/15'
+                            : delta?.subDir === 'down'
+                            ? 'bg-rose-500/15'
+                            : ''
+                        }`}
+                      >
                         {overallSub > 0 ? (
-                          <span
-                            className={`inline-block font-bold px-1.5 py-0.5 rounded text-[11px] ${
-                              overallSub >= 25
-                                ? isDark
-                                  ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/80'
-                                  : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                : overallSub >= 1
-                                ? isDark
-                                  ? 'bg-blue-950/70 text-blue-300 border border-blue-800/80'
-                                  : 'bg-blue-50 text-blue-700 border border-blue-200'
-                                : isDark
-                                ? 'bg-slate-800 text-slate-300 border border-slate-700'
-                                : 'bg-slate-100 text-slate-700 border border-slate-200'
-                            }`}
-                          >
-                            {overallSub.toFixed(2)}x
-                          </span>
+                          <div>
+                            <span
+                              className={`inline-block font-bold px-1.5 py-0.5 rounded text-[11px] ${
+                                overallSub >= 25
+                                  ? isDark
+                                    ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/80'
+                                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : overallSub >= 1
+                                  ? isDark
+                                    ? 'bg-blue-950/70 text-blue-300 border border-blue-800/80'
+                                    : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                  : isDark
+                                  ? 'bg-slate-800 text-slate-300 border border-slate-700'
+                                  : 'bg-slate-100 text-slate-700 border border-slate-200'
+                              }`}
+                            >
+                              {overallSub.toFixed(2)}x
+                            </span>
+                            {(qibSub > 0 || retailSub > 0) && (
+                              <div className={`text-[9px] mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                                {qibSub > 0 ? `QIB ${qibSub.toFixed(1)}x` : ''}
+                                {qibSub > 0 && retailSub > 0 ? ' • ' : ''}
+                                {retailSub > 0 ? `RII ${retailSub.toFixed(1)}x` : ''}
+                              </div>
+                            )}
+                            {shortSubTime && (ipo.issue.status === 'OPEN' || ipo.issue.status === 'CLOSED') && (
+                              <div className={`text-[9px] ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                                {shortSubTime}
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <span className={isDark ? 'text-slate-500' : 'text-slate-400'}>–</span>
                         )}

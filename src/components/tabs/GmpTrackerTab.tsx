@@ -11,6 +11,7 @@ import {
   ArrowUpRight,
   ShieldCheck,
   Search,
+  RefreshCw,
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -27,6 +28,9 @@ interface GmpTrackerTabProps {
   allIPOs?: IPORecord[];
   onSelectIPO?: (ipo: IPORecord) => void;
   onOpenAllotmentModal?: () => void;
+  isSyncingLive?: boolean;
+  lastLiveSyncAt?: string;
+  onRefreshLive?: () => void;
 }
 
 export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
@@ -34,6 +38,9 @@ export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
   allIPOs = [],
   onSelectIPO,
   onOpenAllotmentModal,
+  isSyncingLive,
+  lastLiveSyncAt,
+  onRefreshLive,
 }) => {
   const { isDark } = useTheme();
   const { gmpQuotes, gmpHistory, issue } = ipo;
@@ -83,10 +90,33 @@ export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
               <TrendingUp className="h-4 w-4 text-emerald-500" /> Multi-Source Grey Market Premium (GMP) Tracking Matrix
             </h3>
             <p className={`text-xs mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              Independent aggregator reports for {ipo.company.name} (Source link verification attached)
+              Independent aggregator reports for {ipo.company.name}
+              {lastLiveSyncAt
+                ? ` • Auto-synced ${new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
+                    timeZone: 'Asia/Kolkata',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hour12: true,
+                  })} IST`
+                : ' (Source link verification attached)'}
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {onRefreshLive && (
+              <button
+                type="button"
+                onClick={onRefreshLive}
+                disabled={isSyncingLive}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-semibold transition ${
+                  isDark
+                    ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-60'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-60'
+                }`}
+              >
+                <RefreshCw className={`h-3 w-3 ${isSyncingLive ? 'animate-spin text-blue-500' : 'text-emerald-500'}`} />
+                <span>{isSyncingLive ? 'Syncing...' : 'Refresh GMP'}</span>
+              </button>
+            )}
             {onOpenAllotmentModal && (
               <button
                 onClick={onOpenAllotmentModal}

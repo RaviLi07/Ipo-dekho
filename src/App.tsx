@@ -1,4 +1,4 @@
-import React, { useState, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useCallback, useRef, lazy, Suspense } from 'react';
 import { ALL_IPOS } from './data/ipoData';
 import { IPORecord, LiveStockQuote } from './types/ipo';
 import { Header } from './components/Header';
@@ -15,6 +15,7 @@ import {
   ShieldAlert,
   Bell,
   Sparkles,
+  Award,
 } from 'lucide-react';
 
 import { PriceAlertToastStack } from './components/PriceAlertToastStack';
@@ -22,8 +23,17 @@ import { PriceAlertProvider, usePriceAlerts } from './context/PriceAlertContext'
 import { autoResolveAllIPOs, evaluateIPOLifecycle } from './services/ipoLifecycleEngine';
 import { applyPageSEO } from './services/seoManager';
 
+export interface LiveCellDelta {
+  gmpDir?: 'up' | 'down';
+  subDir?: 'up' | 'down';
+  cmpDir?: 'up' | 'down';
+  statusChanged?: boolean;
+  updatedAt: number;
+}
+
 // Code-split heavy chart/research tabs & modals so initial homepage stays ultra-light and instant
 const OverviewTab = lazy(() => import('./components/tabs/OverviewTab').then((m) => ({ default: m.OverviewTab })));
+const ReviewsTab = lazy(() => import('./components/tabs/ReviewsTab').then((m) => ({ default: m.ReviewsTab })));
 const FinancialsTab = lazy(() => import('./components/tabs/FinancialsTab').then((m) => ({ default: m.FinancialsTab })));
 const RatiosDuPontTab = lazy(() => import('./components/tabs/RatiosDuPontTab').then((m) => ({ default: m.RatiosDuPontTab })));
 const ValuationDCFTab = lazy(() => import('./components/tabs/ValuationDCFTab').then((m) => ({ default: m.ValuationDCFTab })));
@@ -50,8 +60,12 @@ function AppContent() {
   const [allotmentSelectedCin, setAllotmentSelectedCin] = useState<string | undefined>(undefined);
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string>('');
   const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [liveDeltaMap, setLiveDeltaMap] = useState<Record<string, LiveCellDelta>>({});
+  const sseConnectedRef = useRef<boolean>(false);
   const [activeTab, setActiveTab] = useState<
     | 'OVERVIEW'
+    | 'REVIEWS'
     | 'FINANCIALS'
     | 'RATIOS_DUPONT'
     | 'VALUATION_DCF'
@@ -62,98 +76,192 @@ function AppContent() {
     | 'AI_ASSISTANT'
   >('OVERVIEW');
 
-  // Automated real-time lifecycle audit (automatically updates status as calendar dates arrive)
+  const applyRemoteRegistry = useCallback((remoteIpos: IPORecord[], syncedAt?: string) => {
+    if (!Array.isArray(remoteIpos) || remoteIpos.length === 0) return;
+
+    const remoteByCin = new Map<string, IPORecord>(
+      remoteIpos.map((item) => [item.company.cin.toUpperCase(), item])
+    );
+    const statusRank: Record<string, number> = { OPEN: 0, UPCOMING: 1, CLOSED: 2, LISTED: 3 };
+    const now = Date.now();
+
+    const getOverallSub = (rec: IPORecord) =>
+      rec.subscriptions.find(
+        (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
+      )?.multiplier || 0;
+
+    setAllIPOs((prev) => {
+      const prevByCin = new Map<string, IPORecord>(prev.map((item) => [item.company.cin.toUpperCase(), item]));
+      const nextDeltas: Record<string, LiveCellDelta> = {};
+
+      for (const fresh of remoteIpos) {
+        const key = fresh.company.cin.toUpperCase();
+        const old = prevByCin.get(key);
+        if (!old) continue;
+
+        const oldGmp = old.gmpQuotes[0]?.gmp ?? 0;
+        const newGmp = fresh.gmpQuotes[0]?.gmp ?? 0;
+        const oldSub = getOverallSub(old);
+        const newSub = getOverallSub(fresh);
+        const oldCmp = old.liveQuote?.cmp ?? 0;
+        const newCmp = fresh.liveQuote?.cmp ?? 0;
+
+        const delta: LiveCellDelta = { updatedAt: now };
+        let changed = false;
+
+        if (newGmp !== oldGmp) {
+          delta.gmpDir = newGmp > oldGmp ? 'up' : 'down';
+          changed = true;
+        }
+        if (Math.abs(newSub - oldSub) >= 0.01) {
+          delta.subDir = newSub > oldSub ? 'up' : 'down';
+          changed = true;
+        }
+        if (fresh.issue.status === 'LISTED' && oldCmp > 0 && newCmp > 0 && Math.abs(newCmp - oldCmp) >= 0.01) {
+          delta.cmpDir = newCmp > oldCmp ? 'up' : 'down';
+          changed = true;
+        }
+        if (old.issue.status !== fresh.issue.status) {
+          delta.statusChanged = true;
+          changed = true;
+        }
+        if (changed) {
+          nextDeltas[key] = delta;
+        }
+      }
+
+      if (Object.keys(nextDeltas).length > 0) {
+        setLiveDeltaMap((prevMap) => ({ ...prevMap, ...nextDeltas }));
+      }
+
+      // Keep any custom user-ingested/searched stocks not in remote list
+      const customExtras = prev.filter((item) => !remoteByCin.has(item.company.cin.toUpperCase()));
+      const resolved = autoResolveAllIPOs([...remoteIpos, ...customExtras]).ipos;
+      return resolved.sort((a, b) => {
+        const rA = statusRank[a.issue.status] ?? 4;
+        const rB = statusRank[b.issue.status] ?? 4;
+        if (rA !== rB) return rA - rB;
+        if (a.issue.status === 'OPEN' || a.issue.status === 'UPCOMING') {
+          return (a.issue.biddingStartDate || '9999-12-31').localeCompare(b.issue.biddingStartDate || '9999-12-31');
+        }
+        return (b.issue.listingDate || '0000-01-01').localeCompare(a.issue.listingDate || '0000-01-01');
+      });
+    });
+
+    setSelectedIPO((current) => {
+      if (!current) return current;
+      const fresh = remoteByCin.get(current.company.cin.toUpperCase());
+      return fresh ? evaluateIPOLifecycle(fresh).ipo : current;
+    });
+
+    setLastLiveSyncAt(syncedAt || new Date().toISOString());
+    setNowTick(now);
+  }, []);
+
+  // Expire brief cell change flashes after 5 seconds
+  React.useEffect(() => {
+    if (Object.keys(liveDeltaMap).length === 0) return;
+    const timer = setTimeout(() => {
+      const cutoff = Date.now() - 4800;
+      setLiveDeltaMap((prev) => {
+        const next: Record<string, LiveCellDelta> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (v.updatedAt > cutoff) next[k] = v;
+        }
+        return next;
+      });
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [liveDeltaMap]);
+
+  // Automated real-time IST market-hour lifecycle audit & countdown clock (every 15 seconds)
   React.useEffect(() => {
     const interval = setInterval(() => {
-      setAllIPOs((prev) => {
-        const { ipos: updated } = autoResolveAllIPOs(prev);
-        return updated;
-      });
-      setSelectedIPO((current) => {
-        if (!current) return current;
-        const { ipo: refreshed } = evaluateIPOLifecycle(current);
-        return refreshed;
-      });
-    }, 60000);
+      const now = new Date();
+      setNowTick(now.getTime());
+      setAllIPOs((prev) => autoResolveAllIPOs(prev, now).ipos);
+      setSelectedIPO((current) => (current ? evaluateIPOLifecycle(current, now).ipo : current));
+    }, 15_000);
     return () => clearInterval(interval);
   }, []);
 
   // Fetch full live-synced IPO registry (upcoming/open NSE/BSE issues + live subscriptions + live GMP + listed prices)
-  const fetchLiveRegistry = useCallback(async (forceRefresh = false, signal?: AbortSignal) => {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    setIsSyncingLive(true);
-    const url = forceRefresh ? '/api/v1/ipo/full?refresh=1' : '/api/v1/ipo/full';
+  const fetchLiveRegistry = useCallback(
+    async (forceRefresh = false, signal?: AbortSignal) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      setIsSyncingLive(true);
+      const url = forceRefresh ? '/api/v1/ipo/full?refresh=1' : '/api/v1/ipo/full';
 
-    const attemptFetch = async (): Promise<Response> => {
-      return fetch(url, { signal, cache: 'no-store' });
-    };
+      const attemptFetch = async (): Promise<Response> => {
+        return fetch(url, { signal, cache: 'no-store' });
+      };
 
-    try {
-      let res: Response;
       try {
-        res = await attemptFetch();
-      } catch (firstErr) {
+        let res: Response;
+        try {
+          res = await attemptFetch();
+        } catch {
+          if (signal?.aborted) return;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (signal?.aborted) return;
+          res = await attemptFetch();
+        }
+
+        if (!res.ok) return;
+        const payload = await res.json();
         if (signal?.aborted) return;
-        // Brief retry in case the server was mid-restart or hit a transient network blip
-        await new Promise((resolve) => setTimeout(resolve, 1800));
-        if (signal?.aborted) return;
-        res = await attemptFetch();
+        if (!payload?.success || !Array.isArray(payload.data) || payload.data.length === 0) return;
+
+        applyRemoteRegistry(payload.data, payload.syncedAt);
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+        console.warn('Live NSE/BSE IPO registry sync temporarily unavailable; using cached data.');
+      } finally {
+        if (!signal?.aborted) {
+          setIsSyncingLive(false);
+        }
       }
+    },
+    [applyRemoteRegistry]
+  );
 
-      if (!res.ok) return;
-      const payload = await res.json();
-      if (signal?.aborted) return;
-      if (!payload?.success || !Array.isArray(payload.data) || payload.data.length === 0) return;
-
-      const remoteIpos: IPORecord[] = payload.data;
-      const remoteByCin = new Map<string, IPORecord>(
-        remoteIpos.map((item) => [item.company.cin.toUpperCase(), item])
-      );
-
-      const statusRank: Record<string, number> = { OPEN: 0, UPCOMING: 1, CLOSED: 2, LISTED: 3 };
-      setAllIPOs((prev) => {
-        // Keep any custom user-ingested/searched stocks not in remote list
-        const customExtras = prev.filter((item) => !remoteByCin.has(item.company.cin.toUpperCase()));
-        const resolved = autoResolveAllIPOs([...remoteIpos, ...customExtras]).ipos;
-        return resolved.sort((a, b) => {
-          const rA = statusRank[a.issue.status] ?? 4;
-          const rB = statusRank[b.issue.status] ?? 4;
-          if (rA !== rB) return rA - rB;
-          if (a.issue.status === 'OPEN' || a.issue.status === 'UPCOMING') {
-            return (a.issue.biddingStartDate || '9999-12-31').localeCompare(b.issue.biddingStartDate || '9999-12-31');
-          }
-          return (b.issue.listingDate || '0000-01-01').localeCompare(a.issue.listingDate || '0000-01-01');
-        });
-      });
-
-      setSelectedIPO((current) => {
-        if (!current) return current;
-        const fresh = remoteByCin.get(current.company.cin.toUpperCase());
-        return fresh ? evaluateIPOLifecycle(fresh).ipo : current;
-      });
-
-      if (payload.syncedAt) {
-        setLastLiveSyncAt(payload.syncedAt);
-      }
-    } catch (err) {
-      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-      console.warn('Live NSE/BSE IPO registry sync temporarily unavailable; using cached data.');
-    } finally {
-      if (!signal?.aborted) {
-        setIsSyncingLive(false);
-      }
-    }
-  }, []);
-
-  // Poll live primary & secondary market data on mount and every 60 seconds (pauses when tab is hidden)
+  // Real-time SSE push stream + 30s resilient polling fallback + instant refresh on tab return
   React.useEffect(() => {
     const controller = new AbortController();
     void fetchLiveRegistry(false, controller.signal);
 
+    let eventSource: EventSource | null = null;
+    if (typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
+      try {
+        eventSource = new EventSource('/api/v1/ipo/stream');
+        const handleStreamPayload = (evt: MessageEvent) => {
+          try {
+            const payload = JSON.parse(evt.data);
+            if (payload?.success && Array.isArray(payload.data)) {
+              sseConnectedRef.current = true;
+              applyRemoteRegistry(payload.data, payload.syncedAt);
+            }
+          } catch {
+            // Ignore malformed SSE event
+          }
+        };
+        eventSource.addEventListener('snapshot', handleStreamPayload as EventListener);
+        eventSource.addEventListener('update', handleStreamPayload as EventListener);
+        eventSource.onerror = () => {
+          sseConnectedRef.current = false;
+        };
+      } catch {
+        sseConnectedRef.current = false;
+      }
+    }
+
     const liveInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      void fetchLiveRegistry(false, controller.signal);
-    }, 60000);
+      // Poll every 30s if SSE is not active, or every 60s as a consistency backstop
+      if (!sseConnectedRef.current) {
+        void fetchLiveRegistry(false, controller.signal);
+      }
+    }, 30_000);
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
@@ -164,10 +272,12 @@ function AppContent() {
 
     return () => {
       controller.abort();
+      if (eventSource) eventSource.close();
+      sseConnectedRef.current = false;
       clearInterval(liveInterval);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [fetchLiveRegistry]);
+  }, [fetchLiveRegistry, applyRemoteRegistry]);
 
   // Evaluate active price alerts whenever live NSE/BSE quotes refresh
   React.useEffect(() => {
@@ -227,12 +337,17 @@ function AppContent() {
     setSelectedIPO(newIpo);
   };
 
-  const handleSyncCompleted = async () => {
+  const handleSyncCompleted = async (syncedData?: IPORecord[], syncedAt?: string) => {
+    if (Array.isArray(syncedData) && syncedData.length > 0) {
+      applyRemoteRegistry(syncedData, syncedAt);
+      return;
+    }
     await fetchLiveRegistry(true);
   };
 
   const tabs = [
     { key: 'OVERVIEW', label: 'Company Overview & Objects', icon: Building2 },
+    { key: 'REVIEWS', label: 'Expert Reviews & Blogs', icon: Award },
     { key: 'FINANCIALS', label: '3-Year Financials (Ind AS)', icon: BarChart3 },
     { key: 'RATIOS_DUPONT', label: 'DuPont Analysis & Red Flags', icon: Layers },
     { key: 'VALUATION_DCF', label: 'Peer Multiples & DCF Model', icon: TrendingUp },
@@ -282,6 +397,8 @@ function AppContent() {
             unitLabel={unitLabel}
             lastLiveSyncAt={lastLiveSyncAt}
             isSyncingLive={isSyncingLive}
+            nowTick={nowTick}
+            liveDeltaMap={liveDeltaMap}
             onRefreshLive={() => fetchLiveRegistry(true)}
           />
         </main>
@@ -486,6 +603,8 @@ function AppContent() {
                 />
               )}
 
+              {activeTab === 'REVIEWS' && <ReviewsTab ipo={selectedIPO} />}
+
               {activeTab === 'FINANCIALS' && (
                 <FinancialsTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
               )}
@@ -504,6 +623,8 @@ function AppContent() {
                   allIPOs={allIPOs}
                   scalar={scalar}
                   unitLabel={unitLabel}
+                  isSyncingLive={isSyncingLive}
+                  onRefreshLive={() => fetchLiveRegistry(true)}
                 />
               )}
 
@@ -516,6 +637,9 @@ function AppContent() {
                     setAllotmentSelectedCin(selectedIPO.company.cin);
                     setIsAllotmentOpen(true);
                   }}
+                  isSyncingLive={isSyncingLive}
+                  lastLiveSyncAt={lastLiveSyncAt}
+                  onRefreshLive={() => fetchLiveRegistry(true)}
                 />
               )}
 

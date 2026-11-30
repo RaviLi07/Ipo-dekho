@@ -39,13 +39,37 @@ import {
   syncLivePrimaryMarket,
   getLivePrimaryMarketMeta,
 } from './src/services/livePrimaryMarketFeed.ts';
+import { fetchLiveIPOReviews } from './src/services/liveReviewsFeed.ts';
 
-// In-memory mutable registry auto-resolved against current calendar dates
+// In-memory mutable registry auto-resolved against current IST calendar & exchange hours
 let { ipos: runtimeIpos } = autoResolveAllIPOs(ALL_IPOS);
 let lastLiveQuoteSyncMs = 0;
 let lastLiveQuoteSyncIso = '';
+let lastPrimarySyncIso = '';
 let liveQuoteRefreshInFlight: Promise<{ updatedCount: number; updatedAt: string }> | null = null;
 let primaryMarketSyncInFlight: Promise<void> | null = null;
+
+// Active Server-Sent Events (SSE) subscribers for real-time live IPO updates
+const sseClients = new Set<Response>();
+
+function broadcastLiveSnapshot(eventType: 'snapshot' | 'update' = 'update'): void {
+  if (sseClients.size === 0) return;
+  const payload = JSON.stringify({
+    success: true,
+    syncedAt: lastPrimarySyncIso || lastLiveQuoteSyncIso || new Date().toISOString(),
+    count: runtimeIpos.length,
+    liveMeta: getLivePrimaryMarketMeta(),
+    data: runtimeIpos,
+  });
+  const frame = `event: ${eventType}\ndata: ${payload}\n\n`;
+  for (const client of Array.from(sseClients)) {
+    try {
+      client.write(frame);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
 
 async function syncPrimaryMarketRegistry(forceRefresh = false): Promise<void> {
   if (primaryMarketSyncInFlight) return primaryMarketSyncInFlight;
@@ -53,6 +77,7 @@ async function syncPrimaryMarketRegistry(forceRefresh = false): Promise<void> {
     try {
       const { ipos: merged } = await syncLivePrimaryMarket(runtimeIpos, forceRefresh);
       runtimeIpos = merged;
+      lastPrimarySyncIso = new Date().toISOString();
     } finally {
       primaryMarketSyncInFlight = null;
     }
@@ -62,7 +87,7 @@ async function syncPrimaryMarketRegistry(forceRefresh = false): Promise<void> {
 
 async function syncLiveMarketQuotes(forceRefresh = false): Promise<{ updatedCount: number; updatedAt: string }> {
   const now = Date.now();
-  if (!forceRefresh && lastLiveQuoteSyncMs > 0 && now - lastLiveQuoteSyncMs < 30_000) {
+  if (!forceRefresh && lastLiveQuoteSyncMs > 0 && now - lastLiveQuoteSyncMs < 25_000) {
     return {
       updatedCount: runtimeIpos.filter((i) => i.issue.status === 'LISTED' && i.liveQuote && !i.liveQuote.isSimulatedLive).length,
       updatedAt: lastLiveQuoteSyncIso || new Date(lastLiveQuoteSyncMs).toISOString(),
@@ -79,7 +104,19 @@ async function syncLiveMarketQuotes(forceRefresh = false): Promise<{ updatedCoun
         lifecycleResolved,
         forceRefresh
       );
-      runtimeIpos = withLiveQuotes;
+      // Merge freshly fetched live quotes into the latest runtimeIpos without clobbering concurrent primary updates
+      const quoteByCin = new Map(
+        withLiveQuotes.filter((i) => i.liveQuote).map((i) => [i.company.cin.toUpperCase(), i.liveQuote!])
+      );
+      runtimeIpos = autoResolveAllIPOs(
+        runtimeIpos.map((item) => {
+          const freshQuote = quoteByCin.get(item.company.cin.toUpperCase());
+          if (item.issue.status === 'LISTED' && freshQuote && !freshQuote.isSimulatedLive) {
+            return { ...item, liveQuote: freshQuote };
+          }
+          return item;
+        })
+      ).ipos;
       lastLiveQuoteSyncMs = Date.now();
       lastLiveQuoteSyncIso = updatedAt;
       return { updatedCount, updatedAt };
@@ -92,8 +129,12 @@ async function syncLiveMarketQuotes(forceRefresh = false): Promise<{ updatedCoun
 }
 
 async function syncAllLiveFeeds(forceRefresh = false): Promise<{ liveQuotesUpdated: number; updatedAt: string }> {
-  await syncPrimaryMarketRegistry(forceRefresh);
-  const quoteRes = await syncLiveMarketQuotes(forceRefresh);
+  // Run primary market feeds (calendar, subscriptions, GMP) & listed exchange quotes in parallel for low latency
+  const [, quoteRes] = await Promise.all([
+    syncPrimaryMarketRegistry(forceRefresh),
+    syncLiveMarketQuotes(forceRefresh),
+  ]);
+  broadcastLiveSnapshot('update');
   return { liveQuotesUpdated: quoteRes.updatedCount, updatedAt: quoteRes.updatedAt };
 }
 
@@ -102,12 +143,24 @@ void syncAllLiveFeeds(true).catch((err) => {
   console.warn('Initial live NSE/BSE primary & secondary feed warm-up skipped:', err?.message || err);
 });
 
-// Background automated exchange & lifecycle ticker (runs every 60s)
+// Background automated exchange & lifecycle ticker (runs every 30s and pushes updates to SSE subscribers)
 setInterval(() => {
   const { ipos: updated } = autoResolveAllIPOs(runtimeIpos);
   runtimeIpos = updated;
   void syncAllLiveFeeds(false).catch(() => {});
-}, 60000);
+}, 30_000);
+
+// Keep SSE streams alive across reverse proxies
+setInterval(() => {
+  if (sseClients.size === 0) return;
+  for (const client of Array.from(sseClients)) {
+    try {
+      client.write(`: heartbeat ${Date.now()}\n\n`);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}, 20_000);
 
 // ---------------- API ENDPOINTS ----------------
 
@@ -183,12 +236,13 @@ app.get('/api/v1/ipo/list', (req: Request, res: Response) => {
 
 // 1.2. Full Live-Synced IPO Registry (Live Upcoming/Open NSE/BSE Issues + Subscriptions + GMP + Listed Quotes)
 app.get('/api/v1/ipo/full', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   try {
     const forceRefresh = String(req.query.refresh || '') === '1';
     await syncAllLiveFeeds(forceRefresh);
     res.json({
       success: true,
-      syncedAt: new Date().toISOString(),
+      syncedAt: lastPrimarySyncIso || new Date().toISOString(),
       count: runtimeIpos.length,
       liveMeta: getLivePrimaryMarketMeta(),
       data: runtimeIpos,
@@ -196,10 +250,72 @@ app.get('/api/v1/ipo/full', async (req: Request, res: Response) => {
   } catch {
     res.json({
       success: true,
-      syncedAt: new Date().toISOString(),
+      syncedAt: lastPrimarySyncIso || new Date().toISOString(),
       count: runtimeIpos.length,
       liveMeta: getLivePrimaryMarketMeta(),
       data: runtimeIpos,
+    });
+  }
+});
+
+// 1.3. Real-Time Server-Sent Events (SSE) Push Stream for Live IPO Status, Subscription, GMP & CMP Updates
+app.get('/api/v1/ipo/stream', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  sseClients.add(res);
+
+  // Send immediate live snapshot upon connection
+  const snapshot = JSON.stringify({
+    success: true,
+    syncedAt: lastPrimarySyncIso || lastLiveQuoteSyncIso || new Date().toISOString(),
+    count: runtimeIpos.length,
+    liveMeta: getLivePrimaryMarketMeta(),
+    data: runtimeIpos,
+  });
+  res.write(`event: snapshot\ndata: ${snapshot}\n\n`);
+
+  // Trigger a fresh background sync if cache is cold
+  if (!lastPrimarySyncIso) {
+    void syncAllLiveFeeds(false).catch(() => {});
+  }
+
+  req.on('close', () => {
+    sseClients.delete(res);
+  });
+});
+
+// 1.4. Live Expert Opinions, Brokerage Reviews & Trusted Financial Blogs per IPO
+app.get('/api/v1/ipo/reviews', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const rawName = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+  const ticker = typeof req.query.ticker === 'string' ? req.query.ticker.trim().slice(0, 24) : undefined;
+  const industry = typeof req.query.industry === 'string' ? req.query.industry.trim().slice(0, 80) : undefined;
+  const forceRefresh = String(req.query.refresh || '') === '1';
+
+  if (!rawName || rawName.length < 2 || rawName.length > 140) {
+    return res.status(400).json({
+      success: false,
+      error: 'Query parameter "name" is required (2–140 characters).',
+    });
+  }
+
+  try {
+    const payload = await fetchLiveIPOReviews({
+      companyName: rawName,
+      ticker,
+      industry,
+      forceRefresh,
+    });
+    return res.json({ success: true, ...payload });
+  } catch (err: any) {
+    return res.status(502).json({
+      success: false,
+      error: 'Unable to fetch live IPO reviews at the moment.',
+      detail: err?.message || 'Upstream review feed error',
     });
   }
 });
@@ -1436,11 +1552,12 @@ app.post('/api/v1/sync/exchanges', async (_req: Request, res: Response) => {
   res.json({
     success: true,
     message: `Live sync complete: ${runtimeIpos.length} IPOs tracked (${meta.liveInjectedCount} new NSE/BSE issues, ${meta.subscriptionRowsFetched} subscription feeds, ${meta.gmpRowsFetched} GMP quotes, ${syncResult.liveQuotesUpdated} listed stock prices).`,
-    syncTimestamp,
+    syncTimestamp: lastPrimarySyncIso || syncTimestamp,
     updatedCount: runtimeIpos.length,
     liveQuotesUpdated: syncResult.liveQuotesUpdated,
     liveMeta: meta,
     updates,
+    data: runtimeIpos,
   });
 });
 

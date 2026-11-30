@@ -3,7 +3,7 @@ import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
 import { getEnrichedInstitutionalProfile } from '../../services/ipoContentEnricher';
 import { SubscriptionSectorHeatmap } from '../SubscriptionSectorHeatmap';
-import { CheckCircle2, Users, Landmark, Award, ShieldCheck, Clock } from 'lucide-react';
+import { CheckCircle2, Users, Landmark, Award, ShieldCheck, Clock, RefreshCw } from 'lucide-react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -19,9 +19,18 @@ interface SubscriptionTabProps {
   allIPOs: IPORecord[];
   scalar: number;
   unitLabel: string;
+  isSyncingLive?: boolean;
+  onRefreshLive?: () => void;
 }
 
-export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({ ipo, allIPOs, scalar, unitLabel }) => {
+export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({
+  ipo,
+  allIPOs,
+  scalar,
+  unitLabel,
+  isSyncingLive,
+  onRefreshLive,
+}) => {
   const { isDark } = useTheme();
   const { subscriptions, anchorInvestors, issue } = ipo;
   const institutionalProfile = getEnrichedInstitutionalProfile(ipo);
@@ -43,7 +52,7 @@ export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({ ipo, allIPOs, 
       <div className={`rounded-xl border p-5 transition-colors ${
         isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200 shadow-sm'
       }`}>
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
           <div>
             <h3 className={`text-sm font-bold uppercase tracking-wider flex items-center gap-2 ${
               isDark ? 'text-slate-200' : 'text-slate-800'
@@ -61,20 +70,39 @@ export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({ ipo, allIPOs, 
             </h3>
             <p className={`text-xs mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
               {isUpcomingOrEmpty
-                ? `Public QIB / HNI / Retail bidding opens ${issue.biddingStartDate} and closes ${issue.biddingEndDate}`
-                : `Source: NSE & BSE Combined Electronic Bidding Platform (Bidding Window: ${issue.biddingStartDate} to ${issue.biddingEndDate})`}
+                ? `Public QIB / HNI / Retail bidding opens ${issue.biddingStartDate || 'TBA'} and closes ${issue.biddingEndDate || 'TBA'}`
+                : `Source: NSE & BSE Combined Electronic Bidding Platform (Window: ${issue.biddingStartDate} to ${issue.biddingEndDate})${
+                    issue.subscriptionUpdatedAt ? ` • As on ${issue.subscriptionUpdatedAt}` : ''
+                  }`}
             </p>
           </div>
 
-          <div className="text-right">
-            <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              {isUpcomingOrEmpty ? 'Bidding Status' : 'Overall Subscription'}
-            </span>
-            <span className={`text-2xl font-black font-mono ${isUpcomingOrEmpty ? 'text-amber-500' : 'text-emerald-500'}`}>
-              {isUpcomingOrEmpty
-                ? 'PRE-OPEN'
-                : `${subscriptions.find((s) => s.category.includes('Overall'))?.multiplier || 0}x`}
-            </span>
+          <div className="flex items-center gap-4 self-end sm:self-auto">
+            {onRefreshLive && (
+              <button
+                type="button"
+                onClick={onRefreshLive}
+                disabled={isSyncingLive}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-[11px] font-semibold transition ${
+                  isDark
+                    ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-60'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-60'
+                }`}
+              >
+                <RefreshCw className={`h-3 w-3 ${isSyncingLive ? 'animate-spin text-blue-500' : 'text-emerald-500'}`} />
+                <span>{isSyncingLive ? 'Syncing...' : 'Refresh Live'}</span>
+              </button>
+            )}
+            <div className="text-right">
+              <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                {isUpcomingOrEmpty ? 'Bidding Status' : 'Overall Subscription'}
+              </span>
+              <span className={`text-2xl font-black font-mono ${isUpcomingOrEmpty ? 'text-amber-500' : 'text-emerald-500'}`}>
+                {isUpcomingOrEmpty
+                  ? 'PRE-OPEN'
+                  : `${subscriptions.find((s) => s.category.includes('Overall'))?.multiplier || 0}x`}
+              </span>
+            </div>
           </div>
         </div>
 

@@ -134,6 +134,10 @@ export interface IssueDetails {
   rhpFilingDate: string;
   registrarName: string;
   brlms: string[];
+  exchangeStatusHint?: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED';
+  subscriptionUpdatedAt?: string;
+  gmpTrend?: 'UP' | 'DOWN' | 'FLAT';
+  gmpRange?: { low: number; high: number };
   objectsOfIssue: {
     category: string;
     description: string;
@@ -303,6 +307,25 @@ export interface IPOFaqItem {
   category?: 'ISSUE_TERMS' | 'VALUATION' | 'ALLOTMENT' | 'GROWTH_RISKS' | 'INSTITUTIONAL';
 }
 
+export type ReviewSourceCategory = 'BROKERAGE' | 'FINANCIAL_MEDIA' | 'IPO_BLOG';
+export type ReviewStance = 'SUBSCRIBE' | 'MAY_APPLY' | 'NEUTRAL' | 'AVOID' | 'ANALYSIS';
+
+export interface ExpertReviewItem {
+  id: string;
+  headline: string;
+  summary: string;
+  sourceName: string;
+  sourceDomain: string;
+  sourceUrl: string;
+  articleUrl: string;
+  publishedDate: string;
+  publishedIso: string;
+  sourceCategory: ReviewSourceCategory;
+  trustTier: 'SEBI_BROKERAGE' | 'TIER_1_MEDIA' | 'VERIFIED_IPO_BLOG';
+  stance: ReviewStance;
+  analystOrAuthor?: string;
+}
+
 export interface IPORecord {
   company: CompanyInfo;
   issue: IssueDetails;
@@ -328,5 +351,7 @@ export interface IPORecord {
   ratios?: CalculatedRatios[];
   liveQuote?: LiveStockQuote;
   faqs?: IPOFaqItem[];
+  expertReviews?: ExpertReviewItem[];
 }
+
 

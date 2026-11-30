@@ -61,6 +61,7 @@ interface ParsedSubscriptionRow {
   openDate: string;
   closeDate: string;
   asOn: string;
+  statusHint?: 'OPEN' | 'CLOSED';
   nseSymbol: string;
   bseCode: string;
 }
@@ -286,6 +287,22 @@ const ENRICHED_METADATA_BY_KEY: Record<
     fy24PatCr: 138.4,
     office: 'Mumbai, Maharashtra, India',
   },
+  tmctransformers: {
+    industry: 'Power Equipment & Electrical Infrastructure',
+    subIndustry: 'Distribution, Power & Specialty Transformers',
+    summary:
+      'TMC Transformers (India) Limited designs and manufactures power, distribution, and cast-resin transformers serving grid utilities, renewable energy parks, data centers, and industrial manufacturing plants across India and export markets.',
+    faceValue: 10,
+    registrar: 'MUFG Intime India Private Limited',
+    brlms: ['SEBI Registered Lead Manager'],
+    fy26RevCr: 485.0,
+    fy26PatCr: 52.4,
+    fy25RevCr: 372.0,
+    fy25PatCr: 36.8,
+    fy24RevCr: 288.0,
+    fy24PatCr: 24.5,
+    office: 'India (Per SEBI RHP Filing)',
+  },
 };
 
 function stripHtml(value: unknown): string {
@@ -312,7 +329,8 @@ export function normalizeCompanyKey(name: string): string {
   return cleanCompanyDisplayName(name)
     .toLowerCase()
     .replace(/\([^)]*\)/g, ' ')
-    .replace(/\b(limited|ltd|india|private|pvt|ipo|plc|co)\b/g, ' ')
+    .replace(/&/g, ' ')
+    .replace(/\b(limited|ltd|india|private|pvt|ipo|plc|co|and)\b/g, ' ')
     .replace(/[^a-z0-9]/g, '')
     .trim();
 }
@@ -342,7 +360,7 @@ function parseIsoDate(rawIso: unknown, rawDisplay?: unknown): string {
   if (isoMatch) return isoMatch[1];
 
   const disp = stripHtml(rawDisplay);
-  const dmy = disp.match(/^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/);
+  const dmy = disp.match(/\b(\d{1,2})-([A-Za-z]{3})-(\d{4})\b/);
   if (dmy) {
     const months: Record<string, string> = {
       jan: '01',
@@ -371,12 +389,35 @@ function shiftDateDays(isoDate: string, deltaDays: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-function getIndianFiscalContext(): { month: number; year: number; fy: string } {
-  const istToday = getCurrentISTDateString();
-  const [year, month] = istToday.split('-').map(Number);
+function buildFiscalMonthTuple(year: number, month: number): { month: number; year: number; fy: string } {
   const fyStart = month >= 4 ? year : year - 1;
   const fyEndShort = String((fyStart + 1) % 100).padStart(2, '0');
   return { month, year, fy: `${fyStart}-${fyEndShort}` };
+}
+
+function getIndianFiscalWindow(): {
+  current: { month: number; year: number; fy: string };
+  calendarMonths: Array<{ month: number; year: number; fy: string }>;
+  subscriptionMonths: Array<{ month: number; year: number; fy: string }>;
+} {
+  const istToday = getCurrentISTDateString();
+  const [year, month, day] = istToday.split('-').map(Number);
+  const current = buildFiscalMonthTuple(year, month);
+
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  const next = buildFiscalMonthTuple(nextYear, nextMonth);
+
+  const prevMonth = month === 1 ? 12 : month - 1;
+  const prevYear = month === 1 ? year - 1 : year;
+  const prev = buildFiscalMonthTuple(prevYear, prevMonth);
+
+  // Always include current + next month for calendar (prevents month-end blackout), and previous month during first 10 days
+  const calendarMonths = day <= 10 ? [prev, current, next] : [current, next];
+  // Include previous month for subscriptions during first 12 days so recently closed/listing IPOs keep live final multiples
+  const subscriptionMonths = day <= 12 ? [current, prev] : [current];
+
+  return { current, calendarMonths, subscriptionMonths };
 }
 
 function inferIndustryFromName(name: string): { industry: string; subIndustry: string } {
@@ -767,6 +808,21 @@ function buildSynthesizedIPORecord(
       rhpFilingDate: openDate ? shiftDateDays(openDate, -7) : getCurrentISTDateString(),
       registrarName: enriched?.registrar || 'MUFG Intime / Bigshare (SEBI RTA)',
       brlms,
+      exchangeStatusHint: ig?.statusHint || sub?.statusHint,
+      subscriptionUpdatedAt: sub?.asOn ? `${sub.asOn} IST` : ig?.updatedOn && ig.subTotal > 0 ? `${ig.updatedOn} IST` : undefined,
+      gmpTrend:
+        gmp?.trend === '↑'
+          ? 'UP'
+          : gmp?.trend === '↓'
+          ? 'DOWN'
+          : ig && ig.gmpHigh > ig.gmpLow
+          ? ig.gmp >= ig.gmpHigh
+            ? 'UP'
+            : ig.gmp <= ig.gmpLow
+            ? 'DOWN'
+            : 'FLAT'
+          : 'FLAT',
+      gmpRange: ig && (ig.gmpHigh !== 0 || ig.gmpLow !== 0) ? { low: ig.gmpLow, high: ig.gmpHigh } : undefined,
       objectsOfIssue:
         freshCr > 0
           ? [
@@ -876,85 +932,99 @@ function buildSynthesizedIPORecord(
   };
 }
 
-// Fetch live NSE/BSE Mainboard & SME IPO calendar
+// Fetch live NSE/BSE Mainboard & SME IPO calendar across adjacent months (prevents month-boundary dropouts)
 async function fetchLiveCalendar(): Promise<ParsedCalendarRow[]> {
-  const { month, year, fy } = getIndianFiscalContext();
-  const url = `${CHITTORGARH_HOST}/82/1/${month}/${year}/${fy}/0/all/0`;
-  try {
-    const res = await fetch(url, {
-      headers: { ...FETCH_HEADERS, Referer: 'https://www.chittorgarh.com/' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return [];
-    const json: any = await res.json();
-    const rows: any[] = Array.isArray(json?.reportTableData) ? json.reportTableData : [];
+  const { calendarMonths } = getIndianFiscalWindow();
+  const maxHorizonDate = shiftDateDays(getCurrentISTDateString(), 75);
+  const byKey = new Map<string, ParsedCalendarRow>();
 
-    return rows
-      .map((r): ParsedCalendarRow | null => {
-        const rawName = String(r.Company || r['~IPO'] || '');
-        const cleanName = cleanCompanyDisplayName(rawName);
-        if (!cleanName) return null;
+  await Promise.all(
+    calendarMonths.map(async ({ month, year, fy }) => {
+      const url = `${CHITTORGARH_HOST}/82/1/${month}/${year}/${fy}/0/all/0`;
+      try {
+        const res = await fetch(url, {
+          headers: { ...FETCH_HEADERS, Referer: 'https://www.chittorgarh.com/' },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) return;
+        const json: any = await res.json();
+        const rows: any[] = Array.isArray(json?.reportTableData) ? json.reportTableData : [];
 
-        const openDate = parseIsoDate(r['~issue_open_date_plan'] || r['~Issue_Open_Date'], r['Opening Date']);
-        const closeDate = parseIsoDate(r['~IssueCloseDate'], r['Closing Date']);
-        const listingDate = parseIsoDate(r['~ListingDate'], r['Listing Date']);
+        for (const r of rows) {
+          const rawName = String(r.Company || r['~IPO'] || '');
+          const cleanName = cleanCompanyDisplayName(rawName);
+          if (!cleanName) continue;
 
-        // Skip placeholder distant future filings beyond a rolling 75-day IST lookahead
-        const maxHorizonDate = shiftDateDays(getCurrentISTDateString(), 75);
-        if (!r['Opening Date'] && !openDate) return null;
-        if (openDate && maxHorizonDate && openDate > maxHorizonDate) return null;
+          const openDate = parseIsoDate(r['~issue_open_date_plan'] || r['~Issue_Open_Date'], r['Opening Date']);
+          const closeDate = parseIsoDate(r['~IssueCloseDate'], r['Closing Date']);
+          const listingDate = parseIsoDate(r['~ListingDate'], r['Listing Date']);
 
-        const categoryRaw = String(r['Issue Category'] || '').toUpperCase();
-        const listingAtRaw = stripHtml(r['Listing at'] || '');
-        const isSme = categoryRaw.includes('SME') || listingAtRaw.toUpperCase().includes('SME');
-        const exchange = isSme
-          ? listingAtRaw.toUpperCase().includes('BSE') && !listingAtRaw.toUpperCase().includes('NSE')
-            ? 'BSE SME'
-            : 'NSE Emerge (SME)'
-          : 'NSE & BSE Mainboard';
+          if (!r['Opening Date'] && !openDate) continue;
+          if (openDate && maxHorizonDate && openDate > maxHorizonDate) continue;
 
-        const band = parsePriceBand(r['Issue Price (Rs.)']);
-        const totalSize = parseNum(r['Total Issue Amount (Incl.Firm reservations) (Rs.cr.)']) || parseNum(r['Issue Amount (Rs.cr.)']);
-        const freshCr = parseNum(r['Fresh Capital (Rs.cr.)']);
-        const ofsCr = parseNum(r['Offer for sale (Rs.cr.)']);
+          const categoryRaw = String(r['Issue Category'] || '').toUpperCase();
+          const listingAtRaw = stripHtml(r['Listing at'] || '');
+          const isSme = categoryRaw.includes('SME') || listingAtRaw.toUpperCase().includes('SME');
+          const exchange = isSme
+            ? listingAtRaw.toUpperCase().includes('BSE') && !listingAtRaw.toUpperCase().includes('NSE')
+              ? 'BSE SME'
+              : 'NSE Emerge (SME)'
+            : 'NSE & BSE Mainboard';
 
-        return {
-          rawName,
-          cleanName,
-          normKey: normalizeCompanyKey(cleanName),
-          boardType: isSme ? 'SME' : 'MAINBOARD',
-          exchange,
-          openDate,
-          closeDate,
-          listingDate,
-          priceBandLow: band.low,
-          priceBandHigh: band.high,
-          isPriceBandTba: band.isTba,
-          totalIssueSizeCr: totalSize,
-          freshIssueAmountCr: freshCr,
-          ofsAmountCr: ofsCr,
-          leadManager: stripHtml(r['Left Lead Manager'] || ''),
-          nseSymbol: stripHtml(r['~nse_symbol'] || '').toUpperCase(),
-          bseCode: stripHtml(r['~bse_script_code'] || ''),
-          isin: stripHtml(r['~isin'] || '').toUpperCase(),
-          slug: stripHtml(r['~URLRewrite_Folder_Name'] || ''),
-        };
-      })
-      .filter((x): x is ParsedCalendarRow => x !== null);
-  } catch {
-    return [];
-  }
+          const band = parsePriceBand(r['Issue Price (Rs.)']);
+          const totalSize =
+            parseNum(r['Total Issue Amount (Incl.Firm reservations) (Rs.cr.)']) || parseNum(r['Issue Amount (Rs.cr.)']);
+          const freshCr = parseNum(r['Fresh Capital (Rs.cr.)']);
+          const ofsCr = parseNum(r['Offer for sale (Rs.cr.)']);
+          const normKey = normalizeCompanyKey(cleanName);
+          if (!normKey) continue;
+
+          const parsed: ParsedCalendarRow = {
+            rawName,
+            cleanName,
+            normKey,
+            boardType: isSme ? 'SME' : 'MAINBOARD',
+            exchange,
+            openDate,
+            closeDate,
+            listingDate,
+            priceBandLow: band.low,
+            priceBandHigh: band.high,
+            isPriceBandTba: band.isTba,
+            totalIssueSizeCr: totalSize,
+            freshIssueAmountCr: freshCr,
+            ofsAmountCr: ofsCr,
+            leadManager: stripHtml(r['Left Lead Manager'] || ''),
+            nseSymbol: stripHtml(r['~nse_symbol'] || '').toUpperCase(),
+            bseCode: stripHtml(r['~bse_script_code'] || ''),
+            isin: stripHtml(r['~isin'] || '').toUpperCase(),
+            slug: stripHtml(r['~URLRewrite_Folder_Name'] || ''),
+          };
+
+          const existing = byKey.get(normKey);
+          if (!existing || (existing.priceBandHigh <= 0 && parsed.priceBandHigh > 0) || (!existing.listingDate && parsed.listingDate)) {
+            byKey.set(normKey, parsed);
+          }
+        }
+      } catch {
+        // Ignore single-month transient failure
+      }
+    })
+  );
+
+  return Array.from(byKey.values());
 }
 
-// Fetch live NSE+BSE category-wise subscription multiples for Mainboard & SME
+// Fetch live NSE+BSE category-wise subscription multiples for Mainboard & SME across active fiscal months
 async function fetchLiveSubscriptions(): Promise<ParsedSubscriptionRow[]> {
-  const { month, year, fy } = getIndianFiscalContext();
-  const urls: Array<{ board: 'MAINBOARD' | 'SME'; url: string }> = [
-    { board: 'MAINBOARD', url: `${CHITTORGARH_HOST}/21/1/${month}/${year}/${fy}/0/mainboard/0` },
-    { board: 'SME', url: `${CHITTORGARH_HOST}/21/1/${month}/${year}/${fy}/0/sme/0` },
-  ];
+  const { subscriptionMonths } = getIndianFiscalWindow();
+  const urls: Array<{ board: 'MAINBOARD' | 'SME'; url: string }> = [];
+  for (const { month, year, fy } of subscriptionMonths) {
+    urls.push({ board: 'MAINBOARD', url: `${CHITTORGARH_HOST}/21/1/${month}/${year}/${fy}/0/mainboard/0` });
+    urls.push({ board: 'SME', url: `${CHITTORGARH_HOST}/21/1/${month}/${year}/${fy}/0/sme/0` });
+  }
 
-  const all: ParsedSubscriptionRow[] = [];
+  const byKey = new Map<string, ParsedSubscriptionRow>();
   await Promise.all(
     urls.map(async ({ board, url }) => {
       try {
@@ -966,11 +1036,22 @@ async function fetchLiveSubscriptions(): Promise<ParsedSubscriptionRow[]> {
         const json: any = await res.json();
         const rows: any[] = Array.isArray(json?.reportTableData) ? json.reportTableData : [];
         for (const r of rows) {
-          const cleanName = cleanCompanyDisplayName(String(r.Company || ''));
+          const rawCompanyText = stripHtml(r.Company || '');
+          const cleanName = cleanCompanyDisplayName(rawCompanyText);
           if (!cleanName) continue;
-          all.push({
+          const normKey = normalizeCompanyKey(cleanName);
+          if (!normKey) continue;
+
+          let statusHint: 'OPEN' | 'CLOSED' | undefined;
+          if (/\s+(CT|C|P)\s*$/.test(rawCompanyText)) {
+            statusHint = 'CLOSED';
+          } else if (/\s+O\s*$/.test(rawCompanyText)) {
+            statusHint = 'OPEN';
+          }
+
+          const row: ParsedSubscriptionRow = {
             cleanName,
-            normKey: normalizeCompanyKey(cleanName),
+            normKey,
             boardType: board,
             qib: parseNum(r['QIB (x)']),
             sNii: parseNum(r['sNII (x)']),
@@ -985,9 +1066,15 @@ async function fetchLiveSubscriptions(): Promise<ParsedSubscriptionRow[]> {
             openDate: parseIsoDate(r['~Issue_Open_Date']),
             closeDate: parseIsoDate(r['~Issue_Close_Date'], r['Closing Date']),
             asOn: stripHtml(r['Subscription as on'] || ''),
+            statusHint,
             nseSymbol: stripHtml(r['~nse_symbol'] || '').toUpperCase(),
             bseCode: stripHtml(r['~bse_script_code'] || ''),
-          });
+          };
+
+          const prev = byKey.get(normKey);
+          if (!prev || row.total >= prev.total) {
+            byKey.set(normKey, row);
+          }
         }
       } catch {
         // Ignore single-board transient error
@@ -995,7 +1082,7 @@ async function fetchLiveSubscriptions(): Promise<ParsedSubscriptionRow[]> {
     })
   );
 
-  return all;
+  return Array.from(byKey.values());
 }
 
 // Fetch live GMP tracker table from IPOWatch
@@ -1079,7 +1166,7 @@ async function fetchLiveInvestorGainTable(): Promise<ParsedInvestorGainRow[]> {
         statusHint = 'LISTED';
       } else if (/\s+O\s*$/.test(rawNameCell)) {
         statusHint = 'OPEN';
-      } else if (/\s+C\s*$/.test(rawNameCell)) {
+      } else if (/\s+(CT|C)\s*$/.test(rawNameCell)) {
         statusHint = 'CLOSED';
       } else if (/\s+U\s*$/.test(rawNameCell)) {
         statusHint = 'UPCOMING';
@@ -1182,7 +1269,7 @@ let cachedMeta: LivePrimaryMarketMeta = {
 };
 
 let lastFetchMs = 0;
-const PRIMARY_SYNC_TTL_MS = 60_000; // 60 seconds for real-time live GMP & subscription sync
+const PRIMARY_SYNC_TTL_MS = 25_000; // 25 seconds for real-time live GMP & intraday subscription sync
 
 export function getLivePrimaryMarketMeta(): LivePrimaryMarketMeta {
   return cachedMeta;
@@ -1304,8 +1391,48 @@ export async function syncLivePrimaryMarket(
         : ipo.subscriptions;
 
     const nextGmpQuotes = ig || gmp ? buildMultiSourceGmpQuotes(ig, gmp, ipo.gmpQuotes) : ipo.gmpQuotes;
-    const nextGmpHistory =
-      ig && ig.historyPoints.length > 0 ? ig.historyPoints : ipo.gmpHistory;
+    const nextGmpHistory = (() => {
+      if (ig && ig.historyPoints.length > 0) {
+        // Merge existing historical dates with latest live points so intraday changes accumulate cleanly
+        const byDate = new Map<string, { date: string; gmp: number; source: string }>();
+        for (const pt of ipo.gmpHistory || []) {
+          if (pt.date) byDate.set(pt.date, pt);
+        }
+        for (const pt of ig.historyPoints) {
+          if (pt.date) byDate.set(pt.date, pt);
+        }
+        return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+      }
+      return ipo.gmpHistory;
+    })();
+
+    const nextExchangeStatusHint =
+      ig?.statusHint || sub?.statusHint || ipo.issue.exchangeStatusHint;
+
+    const nextSubUpdatedAt =
+      sub?.asOn
+        ? `${sub.asOn} IST`
+        : ig?.updatedOn && ig.subTotal > 0
+        ? `${ig.updatedOn} IST`
+        : ipo.issue.subscriptionUpdatedAt;
+
+    const nextGmpTrend: 'UP' | 'DOWN' | 'FLAT' | undefined =
+      gmp?.trend === '↑'
+        ? 'UP'
+        : gmp?.trend === '↓'
+        ? 'DOWN'
+        : ig && ig.gmpHigh > ig.gmpLow
+        ? ig.gmp >= ig.gmpHigh
+          ? 'UP'
+          : ig.gmp <= ig.gmpLow
+          ? 'DOWN'
+          : 'FLAT'
+        : ipo.issue.gmpTrend;
+
+    const nextGmpRange =
+      ig && (ig.gmpHigh !== 0 || ig.gmpLow !== 0)
+        ? { low: ig.gmpLow, high: ig.gmpHigh }
+        : ipo.issue.gmpRange;
 
     return {
       ...ipo,
@@ -1325,6 +1452,10 @@ export async function syncLivePrimaryMarket(
         biddingEndDate: cal?.closeDate || ig?.closeDate || ipo.issue.biddingEndDate,
         allotmentDate: ig?.allotmentDate || ipo.issue.allotmentDate,
         listingDate: cal?.listingDate || ig?.listingDate || ipo.issue.listingDate,
+        exchangeStatusHint: nextExchangeStatusHint,
+        subscriptionUpdatedAt: nextSubUpdatedAt,
+        gmpTrend: nextGmpTrend,
+        gmpRange: nextGmpRange,
       },
       subscriptions: nextSubscriptions,
       gmpQuotes: nextGmpQuotes,
