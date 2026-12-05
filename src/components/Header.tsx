@@ -10,11 +10,14 @@ import {
   PlusCircle,
   Bell,
   BellRing,
+  Lock,
 } from 'lucide-react';
 import { IPORecord } from '../types/ipo';
+import { canRoleIngestIPO } from '../types/admin';
 import { IPOSearchBar } from './IPOSearchBar';
 import { useTheme } from '../context/ThemeContext';
 import { usePriceAlerts } from '../context/PriceAlertContext';
+import { useAdmin } from '../context/AdminContext';
 
 const UploadIPOModal = lazy(() =>
   import('./UploadIPOModal').then((m) => ({ default: m.UploadIPOModal }))
@@ -47,6 +50,8 @@ export const Header: React.FC<HeaderProps> = ({
 }) => {
   const { theme, toggleTheme, isDark } = useTheme();
   const { activeAlerts, unreadTriggeredCount, openAlertModal } = usePriceAlerts();
+  const { session, isAuthenticated, openAdminConsole } = useAdmin();
+  const canIngest = isAuthenticated && canRoleIngestIPO(session?.role);
   const [downloading, setDownloading] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncToast, setSyncToast] = useState<string | null>(null);
@@ -183,19 +188,21 @@ export const Header: React.FC<HeaderProps> = ({
               <span className="hidden xl:inline">{syncing ? 'Syncing...' : 'Auto Sync'}</span>
             </button>
 
-            {/* Ingest / Upload IPO Action */}
-            <button
-              onClick={() => setIsUploadOpen(true)}
-              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
-                isDark
-                  ? 'bg-[#541A2E]/75 hover:bg-[#B51A2B] border-[#B51A2B]/70 text-[#FFA586] hover:text-white'
-                  : 'bg-[#FFF0EA] hover:bg-[#B51A2B] border-[#FFA586] text-[#B51A2B] hover:text-white'
-              }`}
-              title="Ingest new upcoming or recent IPO prospectus"
-            >
-              <PlusCircle className="h-3.5 w-3.5" />
-              <span>+ Ingest IPO</span>
-            </button>
+            {/* Ingest / Upload IPO Action (RBAC protected: Super Admin & Research Analyst only) */}
+            {canIngest && (
+              <button
+                onClick={() => setIsUploadOpen(true)}
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                  isDark
+                    ? 'bg-[#541A2E]/75 hover:bg-[#B51A2B] border-[#B51A2B]/70 text-[#FFA586] hover:text-white'
+                    : 'bg-[#FFF0EA] hover:bg-[#B51A2B] border-[#FFA586] text-[#B51A2B] hover:text-white'
+                }`}
+                title="Ingest new upcoming or recent IPO prospectus (Authorized Analysts & Super Admin)"
+              >
+                <PlusCircle className="h-3.5 w-3.5" />
+                <span>+ Ingest IPO</span>
+              </button>
+            )}
 
             {/* Check Allotment Modal Trigger */}
             <button
@@ -311,6 +318,29 @@ export const Header: React.FC<HeaderProps> = ({
               {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
 
+            {/* Subtle Admin Ops Console Lock Trigger */}
+            <button
+              onClick={openAdminConsole}
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-mono font-medium transition ${
+                isAuthenticated
+                  ? isDark
+                    ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/60'
+                    : 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                  : isDark
+                  ? 'bg-[#161E2F] border-[#384358] text-slate-300 hover:border-slate-500 hover:text-white'
+                  : 'bg-[#FBF7F5] border-[#E4D5CE] text-[#384358] hover:border-[#B51A2B]/50 hover:text-[#161E2F]'
+              }`}
+              title={
+                isAuthenticated
+                  ? `Open Admin Operations Console (${session?.operatorName})`
+                  : 'Open Admin Operations Console (/admin)'
+              }
+              aria-label="Admin Ops Console"
+            >
+              <Lock className={`h-3.5 w-3.5 ${isAuthenticated ? 'text-emerald-400' : 'opacity-80'}`} />
+              <span className="hidden xl:inline">Admin Ops</span>
+            </button>
+
             {/* Excel Export Button */}
             {selectedIPO && (
               <button
@@ -338,11 +368,12 @@ export const Header: React.FC<HeaderProps> = ({
       </header>
 
       {/* Modals (Lazy-loaded only when opened for fast initial load) */}
-      {isUploadOpen && (
+      {isUploadOpen && canIngest && (
         <Suspense fallback={null}>
           <UploadIPOModal
             isOpen={isUploadOpen}
             onClose={() => setIsUploadOpen(false)}
+            authToken={session?.token}
             onIPOUploaded={(newIpo) => {
               if (onIPOUploaded) onIPOUploaded(newIpo);
               onSelectIPO(newIpo);

@@ -1,7 +1,8 @@
 import React from 'react';
 import { IPORecord } from '../types/ipo';
+import { formatDebutReturnPct } from '../types/admin';
 import { useTheme } from '../context/ThemeContext';
-import { TrendingUp, TrendingDown, Radio } from 'lucide-react';
+import { TrendingUp, TrendingDown } from 'lucide-react';
 
 interface MarketTickerTapeProps {
   ipos: IPORecord[];
@@ -100,17 +101,20 @@ export const MarketTickerTape: React.FC<MarketTickerTapeProps> = ({
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                       : item.issue.status === 'CLOSED'
                       ? 'bg-purple-500/20 text-purple-300 border-purple-500/30'
+                      : item.issue.status === 'ALLOTMENT_OUT'
+                      ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'
+                      : item.issue.status === 'DEFERRED' || item.issue.status === 'WITHDRAWN'
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/30'
                       : 'bg-amber-500/20 text-amber-300 border-amber-500/30'
                   }`}
                 >
-                  {item.issue.status}
+                  {item.issue.status === 'ALLOTMENT_OUT' ? 'ALLOTMENT' : item.issue.status}
                 </span>
               )}
 
               {lq && lq.listingReturnPct !== 0 && (
-                <span className="text-[9px] text-slate-400 hidden sm:inline">
-                  (IPO: {lq.listingReturnPct >= 0 ? '+' : ''}
-                  {lq.listingReturnPct.toFixed(0)}%)
+                <span className="text-[9px] text-slate-400 hidden sm:inline tabular-nums">
+                  (IPO: {formatDebutReturnPct(lq.listingReturnPct)})
                 </span>
               )}
             </button>

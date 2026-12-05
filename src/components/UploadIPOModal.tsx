@@ -7,12 +7,14 @@ interface UploadIPOModalProps {
   isOpen: boolean;
   onClose: () => void;
   onIPOUploaded: (newIpo: IPORecord) => void;
+  authToken?: string;
 }
 
 export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
   isOpen,
   onClose,
   onIPOUploaded,
+  authToken,
 }) => {
   const { isDark } = useTheme();
   const [activeMode, setActiveMode] = useState<'AUTO_DISCOVERY' | 'CUSTOM_FORM' | 'PASTE_JSON'>('AUTO_DISCOVERY');
@@ -48,7 +50,10 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
     try {
       const res = await fetch('/api/v1/ipo/upload', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           companyName: companyNameInput.trim(),
           ticker: tickerInput.trim() || undefined,
@@ -91,7 +96,10 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
 
       const res = await fetch('/api/v1/ipo/upload', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        },
         body: JSON.stringify({
           prospectusData: parsed,
         }),
@@ -115,16 +123,16 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-xs animate-in fade-in">
       <div
-        className={`w-full max-w-2xl rounded-2xl border shadow-2xl p-6 relative transition-all ${
+        className={`w-full max-w-2xl max-h-[92dvh] overflow-y-auto rounded-2xl border shadow-2xl p-4 sm:p-6 relative transition-all ${
           isDark ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
         }`}
       >
         {/* Close Button */}
         <button
           onClick={onClose}
-          className={`absolute top-4 right-4 p-1.5 rounded-lg transition ${
+          className={`absolute top-3.5 right-3.5 sm:top-4 sm:right-4 p-1.5 rounded-lg transition cursor-pointer ${
             isDark ? 'hover:bg-slate-800 text-slate-400 hover:text-white' : 'hover:bg-slate-100 text-slate-500 hover:text-slate-900'
           }`}
         >
@@ -132,43 +140,43 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
         </button>
 
         {/* Modal Title */}
-        <div className="flex items-center gap-2.5 mb-1">
-          <div className="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-500">
+        <div className="flex items-start sm:items-center gap-2.5 mb-1 pr-9">
+          <div className="w-8 h-8 rounded-lg bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-500 shrink-0">
             <Database className="h-4 w-4" />
           </div>
-          <div>
-            <h2 className="text-base font-bold uppercase tracking-tight">
+          <div className="min-w-0">
+            <h2 className="text-sm sm:text-base font-bold uppercase tracking-tight leading-snug">
               Ingest & Upload New IPO / Recent Listing
             </h2>
-            <p className={`text-xs ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+            <p className={`text-xs mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
               Auto-generate reconciled Ind AS financials, DuPont models, and live market quotes
             </p>
           </div>
         </div>
 
         {/* Tabs: Auto-Discovery vs Custom JSON */}
-        <div className="flex border-b border-slate-700/40 dark:border-slate-800 my-4 gap-2">
+        <div className="flex border-b border-slate-700/40 dark:border-slate-800 my-4 gap-2 overflow-x-auto no-scrollbar">
           <button
             onClick={() => setActiveMode('AUTO_DISCOVERY')}
-            className={`pb-2.5 px-3 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+            className={`pb-2.5 px-3 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
               activeMode === 'AUTO_DISCOVERY'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-bold'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <Sparkles className="h-3.5 w-3.5 text-blue-500" />
+            <Sparkles className="h-3.5 w-3.5 text-blue-500 shrink-0" />
             <span>AI Automated Discovery</span>
           </button>
 
           <button
             onClick={() => setActiveMode('PASTE_JSON')}
-            className={`pb-2.5 px-3 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 ${
+            className={`pb-2.5 px-3 text-xs font-semibold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
               activeMode === 'PASTE_JSON'
                 ? 'border-blue-600 text-blue-600 dark:text-blue-400 font-bold'
                 : 'border-transparent text-slate-400 hover:text-slate-200'
             }`}
           >
-            <FileText className="h-3.5 w-3.5 text-purple-500" />
+            <FileText className="h-3.5 w-3.5 text-purple-500 shrink-0" />
             <span>Paste / Upload JSON Prospectus</span>
           </button>
         </div>
@@ -272,11 +280,11 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
               The ingestion engine will automatically cross-reference verified SEBI registry templates to construct reconciled 3-year Ind AS statements, DuPont metrics, peer valuation comparison charts, and live quote feeds.
             </p>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={onClose}
-                className={`px-4 py-2 rounded-lg text-xs font-semibold ${
+                className={`w-full sm:w-auto px-4 py-2.5 sm:py-2 rounded-lg text-xs font-semibold cursor-pointer ${
                   isDark ? 'bg-slate-800 hover:bg-slate-700 text-slate-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
                 }`}
               >
@@ -285,7 +293,7 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
               <button
                 type="submit"
                 disabled={loading}
-                className="px-5 py-2 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md flex items-center gap-1.5 disabled:opacity-50"
+                className="w-full sm:w-auto px-5 py-2.5 sm:py-2 rounded-lg text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white shadow-md flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
                 {loading ? <Sparkles className="h-3.5 w-3.5 animate-spin" /> : <PlusCircle className="h-3.5 w-3.5" />}
                 <span>{loading ? 'Structuring Model...' : 'Ingest into Terminal'}</span>
@@ -312,11 +320,11 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
               />
             </div>
 
-            <div className="flex justify-end gap-2 pt-1">
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={onClose}
-                className={`px-4 py-2 rounded-lg text-xs font-semibold ${
+                className={`w-full sm:w-auto px-4 py-2.5 sm:py-2 rounded-lg text-xs font-semibold cursor-pointer ${
                   isDark ? 'bg-slate-800 hover:bg-slate-700 text-slate-300' : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
                 }`}
               >
@@ -325,7 +333,7 @@ export const UploadIPOModal: React.FC<UploadIPOModalProps> = ({
               <button
                 type="submit"
                 disabled={loading}
-                className="px-5 py-2 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white shadow-md flex items-center gap-1.5 disabled:opacity-50"
+                className="w-full sm:w-auto px-5 py-2.5 sm:py-2 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white shadow-md flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
                 <span>Upload & Validate</span>

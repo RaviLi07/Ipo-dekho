@@ -1,8 +1,18 @@
 import express, { Request, Response } from 'express';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { ALL_IPOS } from './src/data/ipoData.ts';
+import { IPORecord } from './src/types/ipo.ts';
+import {
+  AdminRole,
+  AuditLogEntry,
+  DEFAULT_COMPLIANCE_CONFIG,
+  GlobalComplianceConfig,
+  formatCurrentISTTimestamp,
+  isSafeHttpUrl,
+} from './src/types/admin.ts';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -13,7 +23,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
 // Initialize Google GenAI client for server-side execution
 const apiKey = process.env.GEMINI_API_KEY;
@@ -71,12 +81,198 @@ function broadcastLiveSnapshot(eventType: 'snapshot' | 'update' = 'update'): voi
   }
 }
 
+// Admin Operations Console state: overrides preserved across 30s live syncs, immutable audit log & compliance banner
+const adminOverrideByCin = new Map<string, IPORecord>();
+const adminAuditLog: AuditLogEntry[] = [];
+let globalComplianceConfig: GlobalComplianceConfig = { ...DEFAULT_COMPLIANCE_CONFIG };
+
+// Server-side Admin Authentication (role-wise process.env secrets or atomic first-run scrypt claim)
+interface HashedPasscodeRecord {
+  salt: string;
+  hashHex: string;
+  updatedBy: string;
+  updatedAtIst: string;
+}
+
+let claimedMasterPasscode: HashedPasscodeRecord | null = null;
+const claimedRolePasscodes: Partial<Record<AdminRole, HashedPasscodeRecord>> = {};
+const ADMIN_SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const activeAdminSessions = new Map<
+  string,
+  { operatorName: string; role: AdminRole; createdAtMs: number; signedInAtIst: string }
+>();
+
+const VALID_ADMIN_ROLES: ReadonlySet<string> = new Set<AdminRole>([
+  'SUPER_ADMIN',
+  'RESEARCH_ANALYST',
+  'GMP_DATA_OPERATOR',
+]);
+
+const ROLE_ENV_SECRET_KEYS: Record<AdminRole, string> = {
+  SUPER_ADMIN: 'ADMIN_PASSCODE_SUPER_ADMIN',
+  RESEARCH_ANALYST: 'ADMIN_PASSCODE_RESEARCH_ANALYST',
+  GMP_DATA_OPERATOR: 'ADMIN_PASSCODE_GMP_DATA_OPERATOR',
+};
+
+function normalizeEnvSecret(raw?: string): string {
+  let val = (raw || '').trim();
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return val;
+}
+
+function getEnvMasterPasscode(): string {
+  return normalizeEnvSecret(process.env.ADMIN_PASSCODE);
+}
+
+function getEnvRolePasscode(role: AdminRole): string {
+  return normalizeEnvSecret(process.env[ROLE_ENV_SECRET_KEYS[role]]);
+}
+
+function hasAnyEnvAdminPasscode(): boolean {
+  if (getEnvMasterPasscode().length > 0) return true;
+  return (Object.keys(ROLE_ENV_SECRET_KEYS) as AdminRole[]).some((r) => getEnvRolePasscode(r).length > 0);
+}
+
+function hasAnyClaimedAdminPasscode(): boolean {
+  if (claimedMasterPasscode) return true;
+  return (Object.keys(ROLE_ENV_SECRET_KEYS) as AdminRole[]).some((r) => Boolean(claimedRolePasscodes[r]));
+}
+
+type RoleAuthSource = 'ROLE_ENV' | 'ROLE_CLAIMED' | 'MASTER_ENV' | 'MASTER_CLAIMED' | 'UNCONFIGURED';
+
+function getRoleAuthSource(role: AdminRole): RoleAuthSource {
+  if (getEnvRolePasscode(role).length > 0) return 'ROLE_ENV';
+  if (claimedRolePasscodes[role]) return 'ROLE_CLAIMED';
+  if (getEnvMasterPasscode().length > 0) return 'MASTER_ENV';
+  if (claimedMasterPasscode) return 'MASTER_CLAIMED';
+  return 'UNCONFIGURED';
+}
+
+function buildRoleStatusMap(): Record<AdminRole, { source: RoleAuthSource; envKey: string }> {
+  return {
+    SUPER_ADMIN: { source: getRoleAuthSource('SUPER_ADMIN'), envKey: ROLE_ENV_SECRET_KEYS.SUPER_ADMIN },
+    RESEARCH_ANALYST: { source: getRoleAuthSource('RESEARCH_ANALYST'), envKey: ROLE_ENV_SECRET_KEYS.RESEARCH_ANALYST },
+    GMP_DATA_OPERATOR: { source: getRoleAuthSource('GMP_DATA_OPERATOR'), envKey: ROLE_ENV_SECRET_KEYS.GMP_DATA_OPERATOR },
+  };
+}
+
+function sha256Buffer(value: string): Buffer {
+  return crypto.createHash('sha256').update(value, 'utf8').digest();
+}
+
+function hashPasscodeWithScrypt(passcode: string, updatedBy: string, updatedAtIst: string): HashedPasscodeRecord {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hashHex = crypto.scryptSync(passcode, salt, 64).toString('hex');
+  return { salt, hashHex, updatedBy, updatedAtIst };
+}
+
+function verifyScryptRecord(candidate: string, record: HashedPasscodeRecord): boolean {
+  const derived = crypto.scryptSync(candidate, record.salt, 64);
+  const stored = Buffer.from(record.hashHex, 'hex');
+  if (derived.length !== stored.length) return false;
+  return crypto.timingSafeEqual(derived, stored);
+}
+
+function verifyEnvSecret(candidate: string, secret: string): boolean {
+  const a = sha256Buffer(candidate);
+  const b = sha256Buffer(secret);
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyAdminPasscodeForRole(
+  role: AdminRole,
+  candidate: string
+): { ok: boolean; needsSetup?: boolean; source: RoleAuthSource } {
+  const source = getRoleAuthSource(role);
+  if (source === 'ROLE_ENV') {
+    return { ok: verifyEnvSecret(candidate, getEnvRolePasscode(role)), source };
+  }
+  if (source === 'ROLE_CLAIMED') {
+    return { ok: verifyScryptRecord(candidate, claimedRolePasscodes[role]!), source };
+  }
+  if (source === 'MASTER_ENV') {
+    return { ok: verifyEnvSecret(candidate, getEnvMasterPasscode()), source };
+  }
+  if (source === 'MASTER_CLAIMED') {
+    return { ok: verifyScryptRecord(candidate, claimedMasterPasscode!), source };
+  }
+  return { ok: false, needsSetup: !hasAnyEnvAdminPasscode() && !hasAnyClaimedAdminPasscode(), source };
+}
+
+function getAdminSessionFromRequest(
+  req: Request
+): { token: string; operatorName: string; role: AdminRole; signedInAtIst: string } | null {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  const session = activeAdminSessions.get(token);
+  if (!session) return null;
+  if (Date.now() - session.createdAtMs > ADMIN_SESSION_TTL_MS) {
+    activeAdminSessions.delete(token);
+    return null;
+  }
+  return { token, operatorName: session.operatorName, role: session.role, signedInAtIst: session.signedInAtIst };
+}
+
+function requireAdminRoles(
+  req: Request,
+  res: Response,
+  allowedRoles: AdminRole[]
+): { token: string; operatorName: string; role: AdminRole; signedInAtIst: string } | null {
+  const session = getAdminSessionFromRequest(req);
+  if (!session) {
+    res.status(401).json({ success: false, error: 'Admin authentication required.' });
+    return null;
+  }
+  if (!allowedRoles.includes(session.role)) {
+    res.status(403).json({
+      success: false,
+      error: `Role ${session.role} is not authorized for this operation.`,
+    });
+    return null;
+  }
+  return session;
+}
+
+function applyAdminOverridesToList(list: IPORecord[]): IPORecord[] {
+  if (adminOverrideByCin.size === 0) return list;
+  const seen = new Set<string>();
+  const merged = list.map((item) => {
+    const key = item.company.cin.toUpperCase();
+    seen.add(key);
+    const overridden = adminOverrideByCin.get(key);
+    return overridden ? overridden : item;
+  });
+  for (const [key, rec] of adminOverrideByCin.entries()) {
+    if (!seen.has(key)) {
+      merged.unshift(rec);
+    }
+  }
+  return merged;
+}
+
+function appendAuditEntries(entries: AuditLogEntry[]): void {
+  if (!entries.length) return;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    adminAuditLog.unshift(entries[i]);
+  }
+  if (adminAuditLog.length > 500) {
+    adminAuditLog.length = 500;
+  }
+}
+
 async function syncPrimaryMarketRegistry(forceRefresh = false): Promise<void> {
   if (primaryMarketSyncInFlight) return primaryMarketSyncInFlight;
   primaryMarketSyncInFlight = (async () => {
     try {
       const { ipos: merged } = await syncLivePrimaryMarket(runtimeIpos, forceRefresh);
-      runtimeIpos = merged;
+      runtimeIpos = autoResolveAllIPOs(applyAdminOverridesToList(merged)).ipos;
       lastPrimarySyncIso = new Date().toISOString();
     } finally {
       primaryMarketSyncInFlight = null;
@@ -318,6 +514,396 @@ app.get('/api/v1/ipo/reviews', async (req: Request, res: Response) => {
       detail: err?.message || 'Upstream review feed error',
     });
   }
+});
+
+// 1.45. Admin Operations Console Auth, Override, Compliance & Audit Endpoints
+app.get('/api/v1/compliance', (_req: Request, res: Response) => {
+  res.json({ success: true, data: globalComplianceConfig });
+});
+
+app.get('/api/v1/admin/auth/status', (_req: Request, res: Response) => {
+  const envConfigured = hasAnyEnvAdminPasscode();
+  const masterEnvConfigured = getEnvMasterPasscode().length > 0;
+  const isClaimed = hasAnyClaimedAdminPasscode();
+  res.json({
+    success: true,
+    envConfigured,
+    masterEnvConfigured,
+    isClaimed,
+    needsSetup: !envConfigured && !isClaimed,
+    roleStatus: buildRoleStatusMap(),
+  });
+});
+
+app.post('/api/v1/admin/auth/setup', (req: Request, res: Response) => {
+  if (hasAnyEnvAdminPasscode() || hasAnyClaimedAdminPasscode()) {
+    return res.status(409).json({
+      success: false,
+      error: 'Admin passcode is already configured. Please sign in with your existing passcode.',
+    });
+  }
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+  const operatorName =
+    typeof req.body?.operatorName === 'string' && req.body.operatorName.trim().length >= 2
+      ? req.body.operatorName.trim().slice(0, 60)
+      : 'Lead Ops Admin';
+  const rawRole = typeof req.body?.role === 'string' ? req.body.role : 'SUPER_ADMIN';
+  const role: AdminRole = VALID_ADMIN_ROLES.has(rawRole) ? (rawRole as AdminRole) : 'SUPER_ADMIN';
+
+  if (passcode.length < 6 || passcode.length > 128) {
+    return res.status(400).json({
+      success: false,
+      error: 'Passcode must be between 6 and 128 characters.',
+    });
+  }
+
+  const rawRolePasscodes = req.body?.rolePasscodes && typeof req.body.rolePasscodes === 'object' ? req.body.rolePasscodes : {};
+  const optionalRoleEntries: Array<[AdminRole, string]> = [];
+  for (const r of ['SUPER_ADMIN', 'RESEARCH_ANALYST', 'GMP_DATA_OPERATOR'] as AdminRole[]) {
+    const val = typeof rawRolePasscodes[r] === 'string' ? rawRolePasscodes[r].trim() : '';
+    if (val.length > 0) {
+      if (val.length < 6 || val.length > 128) {
+        return res.status(400).json({
+          success: false,
+          error: `Optional passcode for ${r.replace(/_/g, ' ')} must be between 6 and 128 characters.`,
+        });
+      }
+      optionalRoleEntries.push([r, val]);
+    }
+  }
+
+  const nowIst = formatCurrentISTTimestamp();
+  claimedMasterPasscode = hashPasscodeWithScrypt(passcode, operatorName, nowIst);
+  for (const [r, roleSecret] of optionalRoleEntries) {
+    claimedRolePasscodes[r] = hashPasscodeWithScrypt(roleSecret, operatorName, nowIst);
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  activeAdminSessions.set(token, {
+    operatorName,
+    role,
+    createdAtMs: Date.now(),
+    signedInAtIst: nowIst,
+  });
+
+  appendAuditEntries([
+    {
+      id: `AUD-${Date.now()}-SETUP`,
+      timestampIst: nowIst,
+      timestampIso: new Date().toISOString(),
+      updatedBy: operatorName,
+      role,
+      ipoCin: 'SYSTEM',
+      ipoName: 'Admin Security Gate',
+      fieldChanged: 'admin_passcode_claim',
+      oldValue: 'UNCLAIMED',
+      newValue:
+        optionalRoleEntries.length > 0
+          ? `CLAIMED master + ${optionalRoleEntries.length} role passcodes (scrypt-hashed)`
+          : 'CLAIMED master passcode (scrypt-hashed)',
+      tabSource: 'Auth Gate',
+    },
+  ]);
+
+  return res.json({
+    success: true,
+    session: { token, operatorName, role, signedInAtIst: nowIst },
+    roleStatus: buildRoleStatusMap(),
+  });
+});
+
+app.post('/api/v1/admin/auth/login', (req: Request, res: Response) => {
+  const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+  const operatorName =
+    typeof req.body?.operatorName === 'string' && req.body.operatorName.trim().length >= 2
+      ? req.body.operatorName.trim().slice(0, 60)
+      : 'Ops Operator';
+  const rawRole = typeof req.body?.role === 'string' ? req.body.role : 'SUPER_ADMIN';
+  const role: AdminRole = VALID_ADMIN_ROLES.has(rawRole) ? (rawRole as AdminRole) : 'SUPER_ADMIN';
+
+  if (!passcode) {
+    return res.status(400).json({ success: false, error: 'Passcode is required.' });
+  }
+
+  const check = verifyAdminPasscodeForRole(role, passcode);
+  if (check.needsSetup) {
+    return res.status(428).json({
+      success: false,
+      needsSetup: true,
+      error: 'First-run setup required: create your Admin passcode first.',
+    });
+  }
+  if (!check.ok) {
+    const envHint =
+      check.source === 'ROLE_ENV'
+        ? `Invalid passcode for ${role.replace(/_/g, ' ')}. Checked against server ${ROLE_ENV_SECRET_KEYS[role]} secret.`
+        : check.source === 'MASTER_ENV'
+        ? 'Invalid admin passcode. Checked against server ADMIN_PASSCODE secret.'
+        : check.source === 'UNCONFIGURED'
+        ? `No passcode configured for ${role.replace(/_/g, ' ')}. Configure ${ROLE_ENV_SECRET_KEYS[role]} or ADMIN_PASSCODE in Secrets.`
+        : `Invalid passcode for ${role.replace(/_/g, ' ')}.`;
+    return res.status(401).json({
+      success: false,
+      error: envHint,
+      source: check.source,
+    });
+  }
+
+  const token = crypto.randomBytes(32).toString('hex');
+  const nowIst = formatCurrentISTTimestamp();
+  activeAdminSessions.set(token, {
+    operatorName,
+    role,
+    createdAtMs: Date.now(),
+    signedInAtIst: nowIst,
+  });
+
+  return res.json({
+    success: true,
+    session: { token, operatorName, role, signedInAtIst: nowIst },
+  });
+});
+
+app.put('/api/v1/admin/auth/role-passcodes', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN']);
+  if (!session) return;
+
+  const rawRole = typeof req.body?.role === 'string' ? req.body.role : '';
+  const clearRolePasscode = Boolean(req.body?.clear);
+  const newPasscode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim() : '';
+
+  if (!VALID_ADMIN_ROLES.has(rawRole)) {
+    return res.status(400).json({ success: false, error: 'Invalid target role.' });
+  }
+  const targetRole = rawRole as AdminRole;
+
+  if (getEnvRolePasscode(targetRole).length > 0) {
+    return res.status(409).json({
+      success: false,
+      error: `${ROLE_ENV_SECRET_KEYS[targetRole]} is locked via server Secrets. Update it in Settings → Secrets instead.`,
+    });
+  }
+
+  const nowIst = formatCurrentISTTimestamp();
+  if (clearRolePasscode) {
+    delete claimedRolePasscodes[targetRole];
+    const auditEntry: AuditLogEntry = {
+      id: `AUD-${Date.now()}-ROLE-CLR`,
+      timestampIst: nowIst,
+      timestampIso: new Date().toISOString(),
+      updatedBy: session.operatorName,
+      role: session.role,
+      ipoCin: 'SYSTEM',
+      ipoName: 'Role Access Control',
+      fieldChanged: `passcode_${targetRole.toLowerCase()}`,
+      oldValue: 'Dedicated runtime hash',
+      newValue: 'Cleared (inherits master ADMIN_PASSCODE)',
+      tabSource: 'Tab 5: Security',
+    };
+    appendAuditEntries([auditEntry]);
+    return res.json({ success: true, roleStatus: buildRoleStatusMap(), auditEntry });
+  }
+
+  if (newPasscode.length < 6 || newPasscode.length > 128) {
+    return res.status(400).json({
+      success: false,
+      error: 'Role passcode must be between 6 and 128 characters.',
+    });
+  }
+
+  claimedRolePasscodes[targetRole] = hashPasscodeWithScrypt(newPasscode, session.operatorName, nowIst);
+  const auditEntry: AuditLogEntry = {
+    id: `AUD-${Date.now()}-ROLE-SET`,
+    timestampIst: nowIst,
+    timestampIso: new Date().toISOString(),
+    updatedBy: session.operatorName,
+    role: session.role,
+    ipoCin: 'SYSTEM',
+    ipoName: 'Role Access Control',
+    fieldChanged: `passcode_${targetRole.toLowerCase()}`,
+    oldValue: 'Previous credential',
+    newValue: 'Updated (scrypt-hashed on server)',
+    tabSource: 'Tab 5: Security',
+  };
+  appendAuditEntries([auditEntry]);
+
+  return res.json({
+    success: true,
+    roleStatus: buildRoleStatusMap(),
+    auditEntry,
+  });
+});
+
+app.post('/api/v1/admin/auth/logout', (req: Request, res: Response) => {
+  const session = getAdminSessionFromRequest(req);
+  if (session) {
+    activeAdminSessions.delete(session.token);
+  }
+  res.json({ success: true });
+});
+
+app.get('/api/v1/admin/audit', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN', 'RESEARCH_ANALYST', 'GMP_DATA_OPERATOR']);
+  if (!session) return;
+  res.json({ success: true, count: adminAuditLog.length, data: adminAuditLog });
+});
+
+app.put('/api/v1/admin/compliance', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN']);
+  if (!session) return;
+  const body = req.body || {};
+  const showWarningBanner = Boolean(body.showWarningBanner);
+  const warningBannerText =
+    typeof body.warningBannerText === 'string' ? body.warningBannerText.trim().slice(0, 600) : globalComplianceConfig.warningBannerText;
+  const sebiDisclaimerText =
+    typeof body.sebiDisclaimerText === 'string' ? body.sebiDisclaimerText.trim().slice(0, 1200) : globalComplianceConfig.sebiDisclaimerText;
+  const gmpDisclaimerText =
+    typeof body.gmpDisclaimerText === 'string' ? body.gmpDisclaimerText.trim().slice(0, 1200) : globalComplianceConfig.gmpDisclaimerText;
+
+  const nowIst = formatCurrentISTTimestamp();
+  const prev = { ...globalComplianceConfig };
+  globalComplianceConfig = {
+    showWarningBanner,
+    warningBannerText,
+    sebiDisclaimerText,
+    gmpDisclaimerText,
+    updatedAtIst: nowIst,
+    updatedBy: session.operatorName,
+  };
+
+  const entry: AuditLogEntry = {
+    id: `AUD-${Date.now()}-COMP`,
+    timestampIst: nowIst,
+    timestampIso: new Date().toISOString(),
+    updatedBy: session.operatorName,
+    role: session.role,
+    ipoCin: 'GLOBAL',
+    ipoName: 'Global Compliance & Banner',
+    fieldChanged: 'compliance_config',
+    oldValue: `banner=${prev.showWarningBanner}`,
+    newValue: `banner=${showWarningBanner}`,
+    tabSource: 'Tab 5: Compliance',
+  };
+  appendAuditEntries([entry]);
+
+  return res.json({ success: true, data: globalComplianceConfig, auditEntry: entry });
+});
+
+app.put('/api/v1/admin/ipo/:cin', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN', 'RESEARCH_ANALYST', 'GMP_DATA_OPERATOR']);
+  if (!session) return;
+
+  const targetCin = String(req.params.cin || '').trim().toUpperCase();
+  const updatedIpo = req.body?.ipo as IPORecord | undefined;
+  const rawAuditDiffs = Array.isArray(req.body?.auditEntries) ? req.body.auditEntries : [];
+
+  if (!targetCin || !updatedIpo || !updatedIpo.company?.cin || !updatedIpo.issue) {
+    return res.status(400).json({ success: false, error: 'Valid IPO record payload is required.' });
+  }
+
+  // Enforce safe http/https URLs for any user-edited external links
+  if (
+    !isSafeHttpUrl(updatedIpo.issue.allotmentCheckUrl) ||
+    !isSafeHttpUrl(updatedIpo.issue.rhpUrl) ||
+    !isSafeHttpUrl(updatedIpo.company.websiteUrl)
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: 'External URLs (Allotment Link, RHP URL, Website URL) must use http:// or https://.',
+    });
+  }
+
+  const normalizedKey = updatedIpo.company.cin.toUpperCase();
+  adminOverrideByCin.set(normalizedKey, updatedIpo);
+  if (targetCin !== normalizedKey) {
+    adminOverrideByCin.delete(targetCin);
+  }
+
+  const existingIdx = runtimeIpos.findIndex(
+    (item) => item.company.cin.toUpperCase() === targetCin || item.company.cin.toUpperCase() === normalizedKey
+  );
+  if (existingIdx >= 0) {
+    runtimeIpos[existingIdx] = updatedIpo;
+  } else {
+    runtimeIpos.unshift(updatedIpo);
+  }
+  runtimeIpos = autoResolveAllIPOs(runtimeIpos).ipos;
+
+  const nowIst = formatCurrentISTTimestamp();
+  const sanitizedEntries: AuditLogEntry[] = rawAuditDiffs.slice(0, 40).map((d: any, idx: number) => ({
+    id: `AUD-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+    timestampIst: nowIst,
+    timestampIso: new Date().toISOString(),
+    updatedBy: session.operatorName,
+    role: session.role,
+    ipoCin: updatedIpo.company.cin,
+    ipoName: updatedIpo.company.name,
+    fieldChanged: String(d?.fieldChanged || 'record_update').slice(0, 100),
+    oldValue: String(d?.oldValue ?? '—').slice(0, 240),
+    newValue: String(d?.newValue ?? '—').slice(0, 240),
+    tabSource: String(d?.tabSource || 'Admin Ops').slice(0, 60),
+  }));
+  appendAuditEntries(sanitizedEntries);
+  broadcastLiveSnapshot('update');
+
+  return res.json({
+    success: true,
+    data: updatedIpo,
+    auditEntries: sanitizedEntries,
+  });
+});
+
+app.post('/api/v1/admin/ipos/import', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN']);
+  if (!session) return;
+
+  const incoming = req.body?.records;
+  if (!Array.isArray(incoming) || incoming.length === 0 || incoming.length > 200) {
+    return res.status(400).json({
+      success: false,
+      error: 'Provide a valid JSON array of 1–200 IPO records to import.',
+    });
+  }
+
+  let importedCount = 0;
+  for (const rec of incoming) {
+    if (!rec || !rec.company?.cin || !rec.company?.name || !rec.issue) continue;
+    const key = String(rec.company.cin).toUpperCase();
+    adminOverrideByCin.set(key, rec);
+    const idx = runtimeIpos.findIndex((x) => x.company.cin.toUpperCase() === key);
+    if (idx >= 0) runtimeIpos[idx] = rec;
+    else runtimeIpos.unshift(rec);
+    importedCount++;
+  }
+
+  if (importedCount === 0) {
+    return res.status(400).json({ success: false, error: 'No valid IPO records found in import payload.' });
+  }
+
+  runtimeIpos = autoResolveAllIPOs(runtimeIpos).ipos;
+  const nowIst = formatCurrentISTTimestamp();
+  const auditEntry: AuditLogEntry = {
+    id: `AUD-${Date.now()}-IMPORT`,
+    timestampIst: nowIst,
+    timestampIso: new Date().toISOString(),
+    updatedBy: session.operatorName,
+    role: session.role,
+    ipoCin: 'BULK',
+    ipoName: 'Registry Backup Import',
+    fieldChanged: 'bulk_json_import',
+    oldValue: 'Previous Registry',
+    newValue: `Imported ${importedCount} IPO records`,
+    tabSource: 'Tab 5: Compliance',
+  };
+  appendAuditEntries([auditEntry]);
+  broadcastLiveSnapshot('update');
+
+  return res.json({
+    success: true,
+    importedCount,
+    data: runtimeIpos,
+    auditEntry,
+  });
 });
 
 // 1.5. Live NSE / BSE Market Lookup & On-Demand IPO/Stock Discovery via Google Search Grounding
@@ -1561,8 +2147,11 @@ app.post('/api/v1/sync/exchanges', async (_req: Request, res: Response) => {
   });
 });
 
-// 8. Upload & Ingest New IPO Prospectus / Upcoming Listing
+// 8. Upload & Ingest New IPO Prospectus / Upcoming Listing (Protected behind Admin RBAC)
 app.post('/api/v1/ipo/upload', async (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN', 'RESEARCH_ANALYST']);
+  if (!session) return;
+
   const {
     companyName,
     ticker,
@@ -1588,6 +2177,10 @@ app.post('/api/v1/ipo/upload', async (req: Request, res: Response) => {
     if (!prospectusData.company.cin) {
       prospectusData.company.cin = `U${Math.floor(10000 + Math.random() * 90000)}DL2024PLC${Math.floor(100000 + Math.random() * 900000)}`;
     }
+    if (!prospectusData.provenanceTag) {
+      prospectusData.provenanceTag = 'DRAFT_AI_PARSED';
+    }
+    adminOverrideByCin.set(prospectusData.company.cin.toUpperCase(), prospectusData);
     runtimeIpos.unshift(prospectusData);
     return res.json({
       success: true,

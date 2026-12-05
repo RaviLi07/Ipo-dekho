@@ -1,7 +1,7 @@
-import { IPORecord } from '../types/ipo';
+import { IPORecord, IPOStatus } from '../types/ipo';
 
 export interface LifecycleEvaluation {
-  status: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED';
+  status: IPOStatus;
   stageText: string;
   badgeColor: string;
   daysRemaining?: number;
@@ -112,14 +112,75 @@ export function evaluateIPOLifecycle(
   const listDate = parseDate(ipo.issue.listingDate);
   const hint = ipo.issue.exchangeStatusHint;
 
-  let newStatus: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED' =
-    ipo.issue.status === 'WITHDRAWN' ? 'CLOSED' : (ipo.issue.status as 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED');
+  let newStatus: IPOStatus = ipo.issue.status;
   let stageText = 'Status Confirmed';
   let badgeColor = 'bg-slate-700 text-slate-200';
   let message = '';
   let daysRemaining: number | undefined;
   let countdownLabel: string = ipo.issue.status;
   let nextMilestoneDate = ipo.issue.listingDate;
+
+  // Respect explicit Admin Operations Console manual lifecycle lock (SEBI extensions, allotment out, deferrals)
+  if (ipo.issue.manualStatusOverride || ipo.issue.status === 'ALLOTMENT_OUT' || ipo.issue.status === 'DEFERRED' || ipo.issue.status === 'WITHDRAWN') {
+    const lockedStatus = ipo.issue.status;
+    const lockedMeta: Record<IPOStatus, { stage: string; badge: string; label: string; msg: string }> = {
+      UPCOMING: {
+        stage: 'Upcoming Issue (Admin Locked)',
+        badge: 'bg-amber-950 text-amber-300 border border-amber-800',
+        label: 'Scheduled (Admin Override)',
+        msg: `Status manually locked as UPCOMING. Scheduled start: ${ipo.issue.biddingStartDate || 'TBA'}.`,
+      },
+      OPEN: {
+        stage: 'Live Bidding Open (Admin Extended)',
+        badge: 'bg-blue-950 text-blue-400 border border-blue-800',
+        label: 'Bidding Open (Admin Override)',
+        msg: `Bidding window manually held OPEN until ${ipo.issue.biddingEndDate || 'SEBI Addendum'} 5:00 PM IST.`,
+      },
+      CLOSED: {
+        stage: 'Issue Closed (Admin Confirmed)',
+        badge: 'bg-purple-950 text-purple-300 border border-purple-800',
+        label: 'Closed • Awaiting Allotment',
+        msg: `Bidding closed. Basis of allotment scheduled on ${ipo.issue.allotmentDate || 'TBA'}.`,
+      },
+      ALLOTMENT_OUT: {
+        stage: 'Basis of Allotment Published',
+        badge: 'bg-cyan-950 text-cyan-300 border border-cyan-800',
+        label: 'Allotment Out',
+        msg: `Allotment finalized via ${ipo.issue.registrarName}. Listing scheduled on ${ipo.issue.listingDate || 'TBA'}.`,
+      },
+      LISTED: {
+        stage: 'Listed & Actively Traded',
+        badge: 'bg-emerald-950 text-emerald-400 border border-emerald-800',
+        label: 'Listed',
+        msg: `Listed on ${ipo.issue.exchange} on ${ipo.issue.listingDate || 'Exchange Debut'}.`,
+      },
+      DEFERRED: {
+        stage: 'Issue Deferred / Postponed',
+        badge: 'bg-amber-950 text-amber-300 border border-amber-700',
+        label: 'Deferred (SEBI Addendum)',
+        msg: 'Public issue schedule deferred pending revised SEBI / BRLM addendum.',
+      },
+      WITHDRAWN: {
+        stage: 'Issue Withdrawn / Cancelled',
+        badge: 'bg-rose-950 text-rose-300 border border-rose-800',
+        label: 'Withdrawn',
+        msg: 'Offer document withdrawn by issuer / BRLMs.',
+      },
+    };
+    const meta = lockedMeta[lockedStatus];
+    return {
+      ipo,
+      evaluation: {
+        status: lockedStatus,
+        stageText: meta.stage,
+        badgeColor: meta.badge,
+        countdownLabel: meta.label,
+        message: meta.msg,
+        isAutomated: false,
+        nextMilestoneDate: ipo.issue.listingDate || ipo.issue.allotmentDate || ipo.issue.biddingStartDate,
+      },
+    };
+  }
 
   const isListingDayPassed = listDate !== null && todayMs > listDate.getTime();
   const isListingDayAfterBell =
@@ -298,7 +359,15 @@ export function autoResolveAllIPOs(
   ipos: IPORecord[],
   referenceDate: Date = new Date()
 ): { ipos: IPORecord[]; summary: Record<string, number> } {
-  const summary = { UPCOMING: 0, OPEN: 0, CLOSED: 0, LISTED: 0 };
+  const summary: Record<string, number> = {
+    UPCOMING: 0,
+    OPEN: 0,
+    CLOSED: 0,
+    ALLOTMENT_OUT: 0,
+    LISTED: 0,
+    DEFERRED: 0,
+    WITHDRAWN: 0,
+  };
   const updatedList = ipos.map((item) => {
     const { ipo, evaluation } = evaluateIPOLifecycle(item, referenceDate);
     summary[evaluation.status] = (summary[evaluation.status] || 0) + 1;

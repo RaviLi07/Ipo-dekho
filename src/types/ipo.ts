@@ -1,6 +1,19 @@
-export type IPOStatus = 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED' | 'WITHDRAWN';
+export type IPOStatus =
+  | 'UPCOMING'
+  | 'OPEN'
+  | 'CLOSED'
+  | 'ALLOTMENT_OUT'
+  | 'LISTED'
+  | 'DEFERRED'
+  | 'WITHDRAWN';
 export type ExchangePlatform = 'BSE_MAINBOARD' | 'NSE_MAINBOARD' | 'BSE_SME' | 'NSE_EMERGE';
 export type DataSourceTier = 'TIER_1_REGULATORY' | 'TIER_2_AGGREGATED' | 'TIER_3_UNOFFICIAL';
+export type DataProvenanceTag =
+  | 'DRAFT_AI_PARSED'
+  | 'DRHP_FILED'
+  | 'RHP_VERIFIED'
+  | 'SYNTHETIC_DEMO'
+  | 'ARCHIVED';
 
 export interface CompanyInfo {
   cin: string;
@@ -135,6 +148,8 @@ export interface IssueDetails {
   registrarName: string;
   brlms: string[];
   exchangeStatusHint?: 'UPCOMING' | 'OPEN' | 'CLOSED' | 'LISTED';
+  manualStatusOverride?: boolean;
+  allotmentCheckUrl?: string;
   subscriptionUpdatedAt?: string;
   gmpTrend?: 'UP' | 'DOWN' | 'FLAT';
   gmpRange?: { low: number; high: number };
@@ -278,6 +293,8 @@ export interface AnchorInvestor {
   allocationAmountCr: number;
   allocationPrice: number;
   percentOfAnchorBook: number;
+  lockIn30DayDate?: string;
+  lockIn90DayDate?: string;
 }
 
 export interface GMPQuote {
@@ -352,6 +369,16 @@ export interface IPORecord {
   liveQuote?: LiveStockQuote;
   faqs?: IPOFaqItem[];
   expertReviews?: ExpertReviewItem[];
+  provenanceTag?: DataProvenanceTag;
+  analystFlagNote?: string;
+  sourceDocSnippets?: { section: string; pageRef: string; text: string }[];
+  excelModelMeta?: {
+    fileName: string;
+    status: 'ANALYST_VERIFIED' | 'AUTO_GENERATED' | 'CUSTOM_UPLOADED';
+    verifiedBy?: string;
+    verifiedAt?: string;
+    sizeBytes?: number;
+  };
 }
 
 
