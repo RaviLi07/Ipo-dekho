@@ -1,8 +1,9 @@
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { z } from 'zod';
 import { ALL_IPOS } from './src/data/ipoData.ts';
 import { IPORecord } from './src/types/ipo.ts';
 import {
@@ -11,8 +12,28 @@ import {
   DEFAULT_COMPLIANCE_CONFIG,
   GlobalComplianceConfig,
   formatCurrentISTTimestamp,
+  isPubliclyVisibleIPO,
   isSafeHttpUrl,
 } from './src/types/admin.ts';
+import {
+  computeDeterministicIssueMetrics,
+  computeDeterministicRatiosFromIndAS,
+  getIPOSlug,
+  resolveRegistrarAllotmentUrl,
+  SandboxedRhpUploadSchema,
+  validateIPOBeforePublish,
+} from './src/services/financialMathEngine.ts';
+import {
+  deletePersistedAlert,
+  evaluatePersistedAlertsAgainstRegistry,
+  listPersistedAlerts,
+  loadPersistedStore,
+  persistAuditEntries,
+  persistComplianceConfig,
+  PersistedUserAlert,
+  persistIPOOverride,
+  upsertPersistedAlert,
+} from './server/persistenceStore.ts';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -23,7 +44,45 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '5mb' }));
+
+// Per-IP sliding-window rate limiter middleware
+function createRateLimiter(windowMs: number, maxRequests: number, bucketName: string) {
+  const buckets = new Map<string, number[]>();
+  return (req: Request, res: Response, next: NextFunction) => {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    const clientIp = forwarded || req.ip || req.socket.remoteAddress || 'unknown';
+    const key = `${bucketName}:${clientIp}`;
+    const now = Date.now();
+    const timestamps = (buckets.get(key) || []).filter((t) => now - t < windowMs);
+    if (timestamps.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((windowMs - (now - timestamps[0])) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('X-RateLimit-Limit', String(maxRequests));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      return res.status(429).json({
+        success: false,
+        error: `Rate limit exceeded for ${bucketName}. Please retry after ${retryAfterSec}s.`,
+      });
+    }
+    timestamps.push(now);
+    buckets.set(key, timestamps);
+    if (buckets.size > 4000) {
+      for (const [k, list] of buckets.entries()) {
+        if (!list.length || now - list[list.length - 1] >= windowMs) buckets.delete(k);
+      }
+    }
+    res.setHeader('X-RateLimit-Limit', String(maxRequests));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, maxRequests - timestamps.length)));
+    next();
+  };
+}
+
+const searchRateLimiter = createRateLimiter(60_000, 60, 'search');
+const aiDossierRateLimiter = createRateLimiter(60_000, 15, 'ai-dossier');
+const excelDownloadRateLimiter = createRateLimiter(60_000, 20, 'xlsx-export');
+const alertsRateLimiter = createRateLimiter(60_000, 40, 'user-alerts');
 
 // Initialize Google GenAI client for server-side execution
 const apiKey = process.env.GEMINI_API_KEY;
@@ -81,10 +140,23 @@ function broadcastLiveSnapshot(eventType: 'snapshot' | 'update' = 'update'): voi
   }
 }
 
-// Admin Operations Console state: overrides preserved across 30s live syncs, immutable audit log & compliance banner
-const adminOverrideByCin = new Map<string, IPORecord>();
-const adminAuditLog: AuditLogEntry[] = [];
-let globalComplianceConfig: GlobalComplianceConfig = { ...DEFAULT_COMPLIANCE_CONFIG };
+// Admin Operations Console state: hydrated from durable server persistence store
+const persistedStore = loadPersistedStore();
+const adminOverrideByCin = new Map<string, IPORecord>(Object.entries(persistedStore.ipos));
+const adminAuditLog: AuditLogEntry[] = [...persistedStore.admin_audit_logs];
+let globalComplianceConfig: GlobalComplianceConfig = {
+  ...DEFAULT_COMPLIANCE_CONFIG,
+  ...persistedStore.compliance_config,
+};
+
+if (adminOverrideByCin.size > 0) {
+  const mergedOnBoot = runtimeIpos.map((item) => adminOverrideByCin.get(item.company.cin.toUpperCase()) || item);
+  const existingKeys = new Set(mergedOnBoot.map((i) => i.company.cin.toUpperCase()));
+  for (const [k, rec] of adminOverrideByCin.entries()) {
+    if (!existingKeys.has(k)) mergedOnBoot.unshift(rec);
+  }
+  runtimeIpos = autoResolveAllIPOs(mergedOnBoot).ipos;
+}
 
 // Server-side Admin Authentication (role-wise process.env secrets or atomic first-run scrypt claim)
 interface HashedPasscodeRecord {
@@ -265,6 +337,7 @@ function appendAuditEntries(entries: AuditLogEntry[]): void {
   if (adminAuditLog.length > 500) {
     adminAuditLog.length = 500;
   }
+  persistAuditEntries(entries);
 }
 
 async function syncPrimaryMarketRegistry(forceRefresh = false): Promise<void> {
@@ -324,12 +397,37 @@ async function syncLiveMarketQuotes(forceRefresh = false): Promise<{ updatedCoun
   return liveQuoteRefreshInFlight;
 }
 
+function isIndianTradingHoursIST(now = new Date()): boolean {
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
+  const day = ist.getUTCDay(); // 0 = Sun, 6 = Sat
+  if (day === 0 || day === 6) return false;
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  return mins >= 10 * 60 && mins <= 17 * 60 + 30; // 10:00 AM - 5:30 PM IST
+}
+
+function getScheduledSyncIntervalMs(): number {
+  return isIndianTradingHoursIST() ? 5 * 60_000 : 15 * 60_000;
+}
+
+let lastScheduledSyncMs = 0;
+
 async function syncAllLiveFeeds(forceRefresh = false): Promise<{ liveQuotesUpdated: number; updatedAt: string }> {
-  // Run primary market feeds (calendar, subscriptions, GMP) & listed exchange quotes in parallel for low latency
+  const now = Date.now();
+  const minInterval = getScheduledSyncIntervalMs();
+  if (!forceRefresh && lastScheduledSyncMs > 0 && now - lastScheduledSyncMs < minInterval) {
+    return {
+      liveQuotesUpdated: runtimeIpos.filter((i) => i.issue.status === 'LISTED' && i.liveQuote && !i.liveQuote.isSimulatedLive).length,
+      updatedAt: lastLiveQuoteSyncIso || lastPrimarySyncIso || new Date(lastScheduledSyncMs).toISOString(),
+    };
+  }
+  // Run primary market feeds (calendar, subscriptions, GMP) & listed exchange quotes in parallel
   const [, quoteRes] = await Promise.all([
     syncPrimaryMarketRegistry(forceRefresh),
     syncLiveMarketQuotes(forceRefresh),
   ]);
+  lastScheduledSyncMs = Date.now();
+  // Evaluate persisted primary & secondary market user alerts on every feed sync
+  evaluatePersistedAlertsAgainstRegistry(runtimeIpos);
   broadcastLiveSnapshot('update');
   return { liveQuotesUpdated: quoteRes.updatedCount, updatedAt: quoteRes.updatedAt };
 }
@@ -339,12 +437,14 @@ void syncAllLiveFeeds(true).catch((err) => {
   console.warn('Initial live NSE/BSE primary & secondary feed warm-up skipped:', err?.message || err);
 });
 
-// Background automated exchange & lifecycle ticker (runs every 30s and pushes updates to SSE subscribers)
+// Scheduled server-side cache refresh (5 min during 10:00 AM–5:30 PM IST trading hours; 15 min off-hours)
 setInterval(() => {
   const { ipos: updated } = autoResolveAllIPOs(runtimeIpos);
   runtimeIpos = updated;
-  void syncAllLiveFeeds(false).catch(() => {});
-}, 30_000);
+  if (Date.now() - lastScheduledSyncMs >= getScheduledSyncIntervalMs()) {
+    void syncAllLiveFeeds(false).catch(() => {});
+  }
+}, 60_000);
 
 // Keep SSE streams alive across reverse proxies
 setInterval(() => {
@@ -356,15 +456,18 @@ setInterval(() => {
       sseClients.delete(client);
     }
   }
-}, 20_000);
+}, 25_000);
 
 // ---------------- API ENDPOINTS ----------------
 
-// 1. List all IPOs with filtering and search
-app.get('/api/v1/ipo/list', (req: Request, res: Response) => {
-  const { query, status, exchange } = req.query;
+// 1. List all IPOs with filtering and search (Strict provenance segregation + rate limiting)
+app.get('/api/v1/ipo/list', searchRateLimiter, (req: Request, res: Response) => {
+  const { query, status, exchange, includeDemo } = req.query;
 
-  let results = runtimeIpos;
+  let results =
+    String(includeDemo || '') === '1'
+      ? runtimeIpos
+      : runtimeIpos.filter((item) => isPubliclyVisibleIPO(item));
 
   if (status && typeof status === 'string' && status !== 'ALL') {
     results = results.filter((item) => item.issue.status === status);
@@ -785,6 +888,7 @@ app.put('/api/v1/admin/compliance', (req: Request, res: Response) => {
     tabSource: 'Tab 5: Compliance',
   };
   appendAuditEntries([entry]);
+  persistComplianceConfig(globalComplianceConfig);
 
   return res.json({ success: true, data: globalComplianceConfig, auditEntry: entry });
 });
@@ -813,11 +917,38 @@ app.put('/api/v1/admin/ipo/:cin', (req: Request, res: Response) => {
     });
   }
 
+  // Server-side pre-publish validation guardrail when publishing to live watchboard or transitioning to LISTED
+  const enforceGuardrail =
+    updatedIpo.provenanceTag === 'RHP_VERIFIED' ||
+    updatedIpo.issue.status === 'LISTED' ||
+    Boolean(req.body?.strictValidation);
+  if (enforceGuardrail) {
+    const check = validateIPOBeforePublish(updatedIpo);
+    if (!check.valid) {
+      return res.status(422).json({
+        success: false,
+        error: check.errors[0],
+        validationErrors: check.errors,
+      });
+    }
+  }
+
+  // Deterministically recompute Ind AS ratios & DuPont metrics from raw statements (Zero LLM Math)
+  if (Array.isArray(updatedIpo.financials) && updatedIpo.financials.length > 0) {
+    const postShares =
+      updatedIpo.issue.postIssueSharesCr ||
+      Number(((updatedIpo.issue.preIssueSharesCr || 0) + (updatedIpo.issue.freshIssueSharesCr || 0)).toFixed(4));
+    updatedIpo.ratios = updatedIpo.financials.map((fs) =>
+      computeDeterministicRatiosFromIndAS(fs, updatedIpo.issue.priceBandHigh, postShares)
+    );
+  }
+
   const normalizedKey = updatedIpo.company.cin.toUpperCase();
   adminOverrideByCin.set(normalizedKey, updatedIpo);
   if (targetCin !== normalizedKey) {
     adminOverrideByCin.delete(targetCin);
   }
+  persistIPOOverride(updatedIpo, targetCin !== normalizedKey ? targetCin : undefined);
 
   const existingIdx = runtimeIpos.findIndex(
     (item) => item.company.cin.toUpperCase() === targetCin || item.company.cin.toUpperCase() === normalizedKey
@@ -828,6 +959,7 @@ app.put('/api/v1/admin/ipo/:cin', (req: Request, res: Response) => {
     runtimeIpos.unshift(updatedIpo);
   }
   runtimeIpos = autoResolveAllIPOs(runtimeIpos).ipos;
+  evaluatePersistedAlertsAgainstRegistry(runtimeIpos);
 
   const nowIst = formatCurrentISTTimestamp();
   const sanitizedEntries: AuditLogEntry[] = rawAuditDiffs.slice(0, 40).map((d: any, idx: number) => ({
@@ -870,6 +1002,7 @@ app.post('/api/v1/admin/ipos/import', (req: Request, res: Response) => {
     if (!rec || !rec.company?.cin || !rec.company?.name || !rec.issue) continue;
     const key = String(rec.company.cin).toUpperCase();
     adminOverrideByCin.set(key, rec);
+    persistIPOOverride(rec);
     const idx = runtimeIpos.findIndex((x) => x.company.cin.toUpperCase() === key);
     if (idx >= 0) runtimeIpos[idx] = rec;
     else runtimeIpos.unshift(rec);
@@ -906,8 +1039,98 @@ app.post('/api/v1/admin/ipos/import', (req: Request, res: Response) => {
   });
 });
 
+// ---------------- PERSISTENT USER ALERTS API (Primary & Secondary Triggers) ----------------
+const CreateUserAlertSchema = z.object({
+  cin: z.string().trim().min(3).max(40),
+  companyName: z.string().trim().min(2).max(160),
+  ticker: z.string().trim().max(24).default(''),
+  triggerType: z.enum(['PRICE_ENTRY', 'PRICE_EXIT', 'QIB_DAY3_SURGE', 'GMP_THRESHOLD', 'ALLOTMENT_OUT']),
+  channel: z.enum(['EMAIL', 'WEB_PUSH', 'BOTH']).default('WEB_PUSH'),
+  email: z.string().trim().email().optional().or(z.literal('')),
+  condition: z.enum(['ABOVE_OR_EQUAL', 'BELOW_OR_EQUAL', 'EVENT']).default('ABOVE_OR_EQUAL'),
+  thresholdValue: z.number().min(0).default(0),
+  note: z.string().trim().max(240).optional(),
+});
+
+app.get('/api/v1/alerts', alertsRateLimiter, (_req: Request, res: Response) => {
+  evaluatePersistedAlertsAgainstRegistry(runtimeIpos);
+  const alerts = listPersistedAlerts();
+  res.json({ success: true, count: alerts.length, data: alerts });
+});
+
+app.post('/api/v1/alerts', alertsRateLimiter, (req: Request, res: Response) => {
+  const parsed = CreateUserAlertSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      error: parsed.error.issues[0]?.message || 'Invalid alert subscription payload.',
+    });
+  }
+  const input = parsed.data;
+  if ((input.channel === 'EMAIL' || input.channel === 'BOTH') && !input.email) {
+    return res.status(400).json({
+      success: false,
+      error: 'A valid email address is required when Email delivery is selected.',
+    });
+  }
+  const newAlert: PersistedUserAlert = {
+    id: `ALR-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    cin: input.cin.toUpperCase(),
+    companyName: input.companyName,
+    ticker: input.ticker.toUpperCase(),
+    triggerType: input.triggerType,
+    channel: input.channel,
+    email: input.email || undefined,
+    condition: input.triggerType === 'ALLOTMENT_OUT' ? 'EVENT' : input.condition,
+    thresholdValue: input.triggerType === 'ALLOTMENT_OUT' ? 0 : Number(input.thresholdValue),
+    note: input.note || undefined,
+    status: 'ACTIVE',
+    createdAtIso: new Date().toISOString(),
+  };
+  upsertPersistedAlert(newAlert);
+  evaluatePersistedAlertsAgainstRegistry(runtimeIpos);
+  const fresh = listPersistedAlerts().find((a) => a.id === newAlert.id) || newAlert;
+  return res.status(201).json({ success: true, data: fresh });
+});
+
+app.delete('/api/v1/alerts/:id', alertsRateLimiter, (req: Request, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  const removed = deletePersistedAlert(id);
+  return res.json({ success: true, removed });
+});
+
+app.patch('/api/v1/alerts/:id/rearm', alertsRateLimiter, (req: Request, res: Response) => {
+  const id = String(req.params.id || '').trim();
+  const existing = listPersistedAlerts().find((a) => a.id === id);
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Alert not found.' });
+  }
+  const rearmed: PersistedUserAlert = {
+    ...existing,
+    status: 'ACTIVE',
+    triggeredAtIso: undefined,
+    triggeredMetricLabel: undefined,
+  };
+  upsertPersistedAlert(rearmed);
+  return res.json({ success: true, data: rearmed });
+});
+
+// Rate-limited Excel export gate
+app.post('/api/v1/ipo/:cin/excel-export-gate', excelDownloadRateLimiter, (req: Request, res: Response) => {
+  const cin = String(req.params.cin || '').trim().toUpperCase();
+  const found = runtimeIpos.find((i) => i.company.cin.toUpperCase() === cin);
+  if (!found) {
+    return res.status(404).json({ success: false, error: 'IPO record not found.' });
+  }
+  return res.json({
+    success: true,
+    approvedAtIso: new Date().toISOString(),
+    ticker: found.company.ticker || found.company.name,
+  });
+});
+
 // 1.5. Live NSE / BSE Market Lookup & On-Demand IPO/Stock Discovery via Google Search Grounding
-app.get('/api/v1/market/lookup', async (req: Request, res: Response) => {
+app.get('/api/v1/market/lookup', searchRateLimiter, async (req: Request, res: Response) => {
   const query = String(req.query.q || '').trim();
   if (!query) {
     return res.status(400).json({ success: false, error: 'Query parameter q is required' });
@@ -1784,7 +2007,7 @@ app.get('/api/v1/ipo/:cin', (req: Request, res: Response) => {
 });
 
 // 3. AI Equity Research Assistant Endpoint
-app.post('/api/v1/ipo/assistant/query', async (req: Request, res: Response) => {
+app.post('/api/v1/ipo/assistant/query', aiDossierRateLimiter, async (req: Request, res: Response) => {
   const { cin, question } = req.body;
 
   if (!question) {
@@ -1902,7 +2125,7 @@ ${ipo.redFlags.map((r, i) => `${i + 1}. **${r.title}** (${r.rhpCitation}): ${r.d
 });
 
 // 4. Multi-Turn Gemini Chatbot with Google Search Grounding (gemini-4-hydrogen)
-app.post('/api/v1/gemini/chat', async (req: Request, res: Response) => {
+app.post('/api/v1/gemini/chat', aiDossierRateLimiter, async (req: Request, res: Response) => {
   const { cin, message, history, enableSearchGrounding = true } = req.body;
 
   if (!message || typeof message !== 'string') {
@@ -2147,59 +2370,119 @@ app.post('/api/v1/sync/exchanges', async (_req: Request, res: Response) => {
   });
 });
 
-// 8. Upload & Ingest New IPO Prospectus / Upcoming Listing (Protected behind Admin RBAC)
+// 8. Upload & Ingest New IPO Prospectus / Upcoming Listing (Admin RBAC + Sandboxed Zod Validation + Zero LLM Math)
 app.post('/api/v1/ipo/upload', async (req: Request, res: Response) => {
   const session = requireAdminRoles(req, res, ['SUPER_ADMIN', 'RESEARCH_ANALYST']);
   if (!session) return;
 
-  const {
-    companyName,
-    ticker,
-    exchange = 'NSE / BSE Mainboard',
-    priceBandLow,
-    priceBandHigh,
-    issueSizeCr,
-    freshIssueCr,
-    industry,
-    prospectusData,
-  } = req.body;
+  const { prospectusData } = req.body || {};
 
-  if (!companyName && !prospectusData) {
-    return res.status(400).json({
-      success: false,
-      error: 'Either companyName or full prospectusData is required.',
-    });
-  }
-
-  // If a full IPORecord is uploaded directly
+  // If a full IPORecord JSON is uploaded directly, enforce provenance draft sandbox & deterministic ratios
   if (prospectusData && prospectusData.company && prospectusData.issue) {
-    // Generate CIN if not present
     if (!prospectusData.company.cin) {
-      prospectusData.company.cin = `U${Math.floor(10000 + Math.random() * 90000)}DL2024PLC${Math.floor(100000 + Math.random() * 900000)}`;
+      prospectusData.company.cin = `U${Math.floor(10000 + Math.random() * 90000)}DL2026PLC${Math.floor(100000 + Math.random() * 900000)}`;
     }
-    if (!prospectusData.provenanceTag) {
-      prospectusData.provenanceTag = 'DRAFT_AI_PARSED';
+    // Always quarantine newly ingested AI/JSON uploads as DRAFT_AI_PARSED until explicit Admin Approve & Publish
+    prospectusData.provenanceTag = 'DRAFT_AI_PARSED';
+    if (Array.isArray(prospectusData.financials) && prospectusData.financials.length > 0) {
+      prospectusData.ratios = prospectusData.financials.map((fs: any) =>
+        computeDeterministicRatiosFromIndAS(fs, Number(prospectusData.issue.priceBandHigh) || 0, Number(prospectusData.issue.postIssueSharesCr) || 0)
+      );
     }
-    adminOverrideByCin.set(prospectusData.company.cin.toUpperCase(), prospectusData);
+    const cinKey = String(prospectusData.company.cin).toUpperCase();
+    adminOverrideByCin.set(cinKey, prospectusData);
+    persistIPOOverride(prospectusData);
     runtimeIpos.unshift(prospectusData);
+    appendAuditEntries([
+      {
+        id: `AUD-${Date.now()}-UPLOAD`,
+        timestampIst: formatCurrentISTTimestamp(),
+        timestampIso: new Date().toISOString(),
+        updatedBy: session.operatorName,
+        role: session.role,
+        ipoCin: prospectusData.company.cin,
+        ipoName: prospectusData.company.name,
+        fieldChanged: 'sandboxed_json_ingest',
+        oldValue: 'None',
+        newValue: 'DRAFT_AI_PARSED (Pending Human Approval)',
+        tabSource: 'Tab 1: Ingestion',
+      },
+    ]);
+    broadcastLiveSnapshot('update');
     return res.json({
       success: true,
-      message: `Successfully ingested prospectus for ${prospectusData.company.name}`,
+      message: `Ingested ${prospectusData.company.name} into DRAFT_AI_PARSED queue. Approve & Publish in Admin Console to make public.`,
       data: prospectusData,
     });
   }
 
-  // Auto-generate reconciled structured model using input params
-  const cleanName = companyName.trim();
-  const cleanTicker = (ticker || cleanName.replace(/[^a-zA-Z]/g, '').slice(0, 8)).toUpperCase();
-  const bandHigh = Number(priceBandHigh) || 250;
-  const bandLow = Number(priceBandLow) || Math.round(bandHigh * 0.95);
-  const totalIssue = Number(issueSizeCr) || 850;
-  const freshIssue = freshIssueCr !== undefined ? Number(freshIssueCr) : Math.round(totalIssue * 0.6);
-  const ofsIssue = Math.max(0, totalIssue - freshIssue);
-  const ind = industry || 'Technology & Digital Transformation';
-  const cin = `U${Math.floor(10000 + Math.random() * 90000)}MH2024PLC${Math.floor(100000 + Math.random() * 900000)}`;
-  const sharesPost = Number((totalIssue / bandHigh * 3.5).toFixed(3));
+  // Sandboxed PDF/Form ingestion strictly validated with Zod (PDF <= 25 MB, raw Ind AS items only)
+  const rawBandHigh = Number(req.body?.priceBandHigh) || 250;
+  const rawBandLow = req.body?.priceBandLow !== undefined ? Number(req.body.priceBandLow) : Math.round(rawBandHigh * 0.95);
+  const rawTotal = Number(req.body?.totalIssueSizeCr ?? req.body?.issueSizeCr) || 850;
+  const rawFresh =
+    req.body?.freshIssueAmountCr !== undefined
+      ? Number(req.body.freshIssueAmountCr)
+      : req.body?.freshIssueCr !== undefined
+      ? Number(req.body.freshIssueCr)
+      : Math.round(rawTotal * 0.6);
+  const rawOfs =
+    req.body?.ofsAmountCr !== undefined ? Number(req.body.ofsAmountCr) : Number(Math.max(0, rawTotal - rawFresh).toFixed(2));
+
+  const parsedInput = SandboxedRhpUploadSchema.safeParse({
+    companyName: req.body?.companyName,
+    legalName: req.body?.legalName,
+    ticker: req.body?.ticker,
+    cin: req.body?.cin,
+    industry: req.body?.industry,
+    boardType: req.body?.boardType === 'SME' ? 'SME' : 'MAINBOARD',
+    exchange: req.body?.exchange || (req.body?.boardType === 'SME' ? 'NSE Emerge SME' : 'NSE / BSE Mainboard'),
+    registrarName: req.body?.registrarName,
+    brlms: req.body?.brlms,
+    priceBandLow: rawBandLow,
+    priceBandHigh: rawBandHigh,
+    lotSize: Number(req.body?.lotSize) || Math.max(10, Math.floor(14500 / Math.max(rawBandHigh, 1))),
+    faceValue: Number(req.body?.faceValue) || 10,
+    totalIssueSizeCr: rawTotal,
+    freshIssueAmountCr: rawFresh,
+    ofsAmountCr: rawOfs,
+    pdfFileName: req.body?.pdfFileName,
+    pdfSizeBytes: req.body?.pdfSizeBytes !== undefined ? Number(req.body.pdfSizeBytes) : undefined,
+    rawFinancials: req.body?.rawFinancials,
+  });
+
+  if (!parsedInput.success) {
+    return res.status(400).json({
+      success: false,
+      error: parsedInput.error.issues[0]?.message || 'RHP ingestion payload failed strict Zod schema validation.',
+      validationIssues: parsedInput.error.issues,
+    });
+  }
+
+  const valid = parsedInput.data;
+  const cleanName = valid.companyName;
+  const cleanTicker = (valid.ticker || cleanName.replace(/[^a-zA-Z]/g, '').slice(0, 8)).toUpperCase();
+  const bandHigh = valid.priceBandHigh;
+  const bandLow = valid.priceBandLow;
+  const totalIssue = valid.totalIssueSizeCr;
+  const freshIssue = valid.freshIssueAmountCr;
+  const ofsIssue = valid.ofsAmountCr;
+  const exchange = valid.exchange;
+  const ind = valid.industry || 'Technology & Digital Transformation';
+  const cin =
+    valid.cin || `U${Math.floor(10000 + Math.random() * 90000)}MH2026PLC${Math.floor(100000 + Math.random() * 900000)}`;
+  const preSharesCr = valid.preIssueSharesCr ?? Number(((totalIssue / Math.max(bandHigh, 1)) * 2.6).toFixed(3));
+  const freshSharesCr = valid.freshIssueSharesCr ?? Number((freshIssue / Math.max(bandHigh, 1)).toFixed(3));
+  const detMetrics = computeDeterministicIssueMetrics({
+    priceBandLow: bandLow,
+    priceBandHigh: bandHigh,
+    lotSize: valid.lotSize,
+    gmp: Math.round(bandHigh * 0.12),
+    preIssueSharesCr: preSharesCr,
+    freshIssueSharesCr: freshSharesCr,
+  });
+  const sharesPost = detMetrics.postIssueDilutedSharesCr;
+  const resolvedReg = resolveRegistrarAllotmentUrl(valid.registrarName || 'KFin Technologies Limited');
 
   const newRecord: any = {
     company: {
@@ -2629,11 +2912,46 @@ app.post('/api/v1/ipo/upload', async (req: Request, res: Response) => {
     },
   };
 
+  // Enforce strict sandbox provenance tag (never live until explicit Admin Approve & Publish)
+  newRecord.provenanceTag = 'DRAFT_AI_PARSED';
+  newRecord.issue.boardType = valid.boardType;
+  newRecord.issue.lotSize = valid.lotSize;
+  newRecord.issue.registrarName = resolvedReg.canonicalName;
+  newRecord.issue.allotmentCheckUrl = resolvedReg.url;
+  newRecord.issue.preIssueSharesCr = preSharesCr;
+  newRecord.issue.freshIssueSharesCr = freshSharesCr;
+  newRecord.issue.postIssueSharesCr = sharesPost;
+  // Recompute all ratios deterministically in TypeScript (Zero LLM Math)
+  if (Array.isArray(newRecord.financials) && newRecord.financials.length > 0) {
+    newRecord.ratios = newRecord.financials.map((fs: any) =>
+      computeDeterministicRatiosFromIndAS(fs, bandHigh, sharesPost)
+    );
+  }
+  newRecord.scorecard.verdict = 'QUANTITATIVE HISTORICAL SCORE (DRAFT — PENDING ANALYST APPROVAL)';
+
+  adminOverrideByCin.set(cin.toUpperCase(), newRecord);
+  persistIPOOverride(newRecord);
   runtimeIpos.unshift(newRecord);
+  appendAuditEntries([
+    {
+      id: `AUD-${Date.now()}-DRAFT`,
+      timestampIst: formatCurrentISTTimestamp(),
+      timestampIso: new Date().toISOString(),
+      updatedBy: session.operatorName,
+      role: session.role,
+      ipoCin: cin,
+      ipoName: cleanName,
+      fieldChanged: 'sandboxed_rhp_ingest',
+      oldValue: valid.pdfFileName ? `PDF: ${valid.pdfFileName}` : 'Manual Form',
+      newValue: 'DRAFT_AI_PARSED (Pending Human Approval)',
+      tabSource: 'Tab 1: Ingestion',
+    },
+  ]);
+  broadcastLiveSnapshot('update');
 
   res.json({
     success: true,
-    message: `Successfully ingested and structured research profile for ${cleanName} into primary database.`,
+    message: `Ingested ${cleanName} into DRAFT_AI_PARSED sandbox queue. Open Admin Console Tab 1 to review & Approve & Publish.`,
     data: newRecord,
   });
 });
@@ -2788,15 +3106,17 @@ app.get('/sitemap.xml', (req: Request, res: Response) => {
     },
   ];
 
-  const seenTickers = new Set<string>();
+  const seenSlugs = new Set<string>();
   for (const ipo of runtimeIpos) {
-    const key = (ipo.company.ticker || ipo.company.cin || '').trim();
-    if (!key || seenTickers.has(key.toUpperCase())) continue;
-    seenTickers.add(key.toUpperCase());
+    // Only index verified public issues in sitemap.xml (never SYNTHETIC_DEMO or DRAFT_AI_PARSED)
+    if (!isPubliclyVisibleIPO(ipo)) continue;
+    const slug = getIPOSlug(ipo);
+    if (!slug || seenSlugs.has(slug)) continue;
+    seenSlugs.add(slug);
 
     const isActive = ipo.issue.status === 'OPEN' || ipo.issue.status === 'UPCOMING';
     urls.push({
-      loc: `${baseUrl}/?ticker=${encodeURIComponent(key)}`,
+      loc: `${baseUrl}/ipo/${encodeURIComponent(slug)}`,
       lastmod: today,
       changefreq: isActive ? 'hourly' : 'daily',
       priority: isActive ? '0.9' : '0.8',

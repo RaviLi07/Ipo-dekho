@@ -73,7 +73,9 @@ export const MarketTickerTape: React.FC<MarketTickerTapeProps> = ({
                   {isListed
                     ? '₹' + cmp.toFixed(2)
                     : item.issue.isPriceBandTba || item.issue.priceBandHigh <= 0
-                    ? 'TBA (Band)'
+                    ? 'TBA'
+                    : item.issue.status === 'CLOSED' || item.issue.status === 'ALLOTMENT_OUT'
+                    ? '₹' + item.issue.priceBandHigh
                     : '₹' + item.issue.priceBandHigh + ' (Band)'}
                 </span>
               </div>

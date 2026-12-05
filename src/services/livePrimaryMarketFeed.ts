@@ -294,7 +294,7 @@ const ENRICHED_METADATA_BY_KEY: Record<
       'TMC Transformers (India) Limited designs and manufactures power, distribution, and cast-resin transformers serving grid utilities, renewable energy parks, data centers, and industrial manufacturing plants across India and export markets.',
     faceValue: 10,
     registrar: 'MUFG Intime India Private Limited',
-    brlms: ['SEBI Registered Lead Manager'],
+    brlms: ['BRLM Details Awaited'],
     fy26RevCr: 485.0,
     fy26PatCr: 52.4,
     fy25RevCr: 372.0,
@@ -641,7 +641,7 @@ function buildSynthesizedIPORecord(
       ? enriched.brlms
       : cal.leadManager
       ? [cal.leadManager]
-      : ['SEBI Registered Lead Manager'];
+      : ['BRLM Details Awaited'];
 
   const gmpQuotes = buildMultiSourceGmpQuotes(ig, gmp);
   const gmpValue = gmpQuotes[0]?.gmp ?? 0;
@@ -1383,7 +1383,19 @@ export async function syncLivePrimaryMarket(
         ? ig.issueSizeCr
         : ipo.issue.totalIssueSizeCr;
 
-    const nextLotSize = ig && ig.lotSize > 0 ? ig.lotSize : ipo.issue.lotSize;
+    const rawMergedLotSize = ig && ig.lotSize > 0 ? ig.lotSize : ipo.issue.lotSize;
+    const isSmeBoard =
+      ipo.issue.boardType === 'SME' ||
+      ipo.issue.exchange.toUpperCase().includes('SME') ||
+      ipo.issue.exchange.toUpperCase().includes('EMERGE');
+    const nextLotSize =
+      rawMergedLotSize > 0
+        ? rawMergedLotSize
+        : !nextTba && nextBandHigh > 0
+        ? isSmeBoard
+          ? Math.max(100, Math.ceil(105000 / nextBandHigh / 50) * 50)
+          : Math.max(1, Math.floor(14900 / nextBandHigh))
+        : 0;
 
     const nextSubscriptions =
       sub && sub.total > 0
@@ -1505,7 +1517,7 @@ export async function syncLivePrimaryMarket(
       totalIssueSizeCr: ig.issueSizeCr,
       freshIssueAmountCr: 0,
       ofsAmountCr: 0,
-      leadManager: enriched?.brlms?.[0] || 'SEBI Registered Lead Manager',
+      leadManager: enriched?.brlms?.[0] || 'BRLM Details Awaited',
       nseSymbol: sub?.nseSymbol || '',
       bseCode: sub?.bseCode || '',
       isin: '',
@@ -1539,7 +1551,7 @@ export async function syncLivePrimaryMarket(
       totalIssueSizeCr: gmp.normKey === 'encubeethicals' ? 3000 : 0,
       freshIssueAmountCr: 0,
       ofsAmountCr: gmp.normKey === 'encubeethicals' ? 3000 : 0,
-      leadManager: enriched?.brlms?.[0] || 'SEBI Registered Lead Manager',
+      leadManager: enriched?.brlms?.[0] || 'BRLM Details Awaited',
       nseSymbol: '',
       bseCode: '',
       isin: '',

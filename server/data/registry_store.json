@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "updatedAtIso": "2026-12-05T16:14:25.626Z",
+  "ipos": {},
+  "ipo_financials_ind_as": {},
+  "anchor_investors": {},
+  "user_alerts": [],
+  "admin_audit_logs": [],
+  "compliance_config": {
+    "showWarningBanner": false,
+    "warningBannerText": "SEBI Investor Notice: Verify final issue price bands, allotment dates, and RHP risk factors directly on NSE, BSE, and SEBI portals prior to ASBA/UPI bidding.",
+    "sebiDisclaimerText": "Financial data sourced from SEBI Offer Documents (RHP/DRHP) and Indian Stock Exchanges (NSE / BSE). This platform is an analytical research tool and does not offer guaranteed investment advice.",
+    "gmpDisclaimerText": "Grey Market Premium (GMP), Kostak, and Subject-to-Sauda rates are strictly unofficial, unregulated market indicators and do not guarantee exchange listing performance."
+  }
+}

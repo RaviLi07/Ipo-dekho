@@ -1,6 +1,7 @@
 import React from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
+import { formatIndianCurrency } from '../../services/financialMathEngine';
 import { getEnrichedInstitutionalProfile } from '../../services/ipoContentEnricher';
 import { SubscriptionSectorHeatmap } from '../SubscriptionSectorHeatmap';
 import { CheckCircle2, Users, Landmark, Award, ShieldCheck, Clock, RefreshCw } from 'lucide-react';
@@ -100,7 +101,13 @@ export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({
               <span className={`text-2xl font-black font-mono ${isUpcomingOrEmpty ? 'text-amber-500' : 'text-emerald-500'}`}>
                 {isUpcomingOrEmpty
                   ? 'PRE-OPEN'
-                  : `${subscriptions.find((s) => s.category.includes('Overall'))?.multiplier || 0}x`}
+                  : (() => {
+                      const mult =
+                        subscriptions.find(
+                          (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
+                        )?.multiplier || 0;
+                      return mult > 0 ? `${mult.toFixed(2)}x` : 'N/A (Awaiting Feed)';
+                    })()}
               </span>
             </div>
           </div>
@@ -277,7 +284,7 @@ export const SubscriptionTab: React.FC<SubscriptionTabProps> = ({
               ? 'text-purple-300 bg-purple-950/60 border-purple-800'
               : 'text-purple-700 bg-purple-50 border-purple-200 font-semibold'
           }`}>
-            Total Anchor Allocation: ₹{(totalAnchorAmount * scalar).toLocaleString()} {unitLabel}
+            Total Anchor Allocation: {formatIndianCurrency(totalAnchorAmount * scalar, unitLabel)}
           </span>
         </div>
 

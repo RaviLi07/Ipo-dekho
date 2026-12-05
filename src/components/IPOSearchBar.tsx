@@ -395,7 +395,7 @@ export const IPOSearchBar: React.FC<IPOSearchBarProps> = ({
 
               return (
                 <button
-                  key={ticker || name}
+                  key={`${cand.type}-${isLoaded ? cand.data.company.cin : cand.data.cin}-${ticker || name}`}
                   onClick={() => handleSelectCandidate(cand)}
                   className={`w-full text-left px-4 py-3 transition flex items-center justify-between group ${
                     isDark ? 'hover:bg-slate-800/80' : 'hover:bg-slate-50'

@@ -283,6 +283,22 @@ export function evaluateIPOLifecycle(
     message = 'Official bidding dates to be announced in RHP filing.';
   }
 
+  // Standardize GMP sub-labels once bidding closes or stock lists (never expose raw timestamps or active bidding labels)
+  const normalizedGmpQuotes =
+    newStatus === 'LISTED'
+      ? ipo.gmpQuotes.map((q) => ({
+          ...q,
+          lastUpdated: 'Post-Listing Benchmark',
+          status: 'DELAYED' as const,
+        }))
+      : newStatus === 'CLOSED' || newStatus === 'ALLOTMENT_OUT'
+      ? ipo.gmpQuotes.map((q) => ({
+          ...q,
+          lastUpdated: 'Listing Day Final GMP',
+          status: 'DELAYED' as const,
+        }))
+      : ipo.gmpQuotes;
+
   // Clone and apply automated transition
   const updatedIpo: IPORecord = {
     ...ipo,
@@ -290,6 +306,7 @@ export function evaluateIPOLifecycle(
       ...ipo.issue,
       status: newStatus,
     },
+    gmpQuotes: normalizedGmpQuotes,
   };
 
   // If transitioned to LISTED, ensure active live quote is populated (unless price band is TBA/0)

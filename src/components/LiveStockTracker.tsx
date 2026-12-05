@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { IPORecord, LiveStockQuote } from '../types/ipo';
 import { useTheme } from '../context/ThemeContext';
 import { usePriceAlerts } from '../context/PriceAlertContext';
+import { formatIndianCurrency } from '../services/financialMathEngine';
 import {
   TrendingUp,
   TrendingDown,
@@ -175,15 +176,15 @@ export const LiveStockTracker: React.FC<LiveStockTrackerProps> = ({
     }
   }, [ipo.liveQuote, timeframe]);
 
-  // Fetch real live quote immediately on stock/timeframe change & poll every 30s when Auto-Refresh is active
+  // Fetch server-cached live quote on stock/timeframe change & refresh every 5 min (SSE pushes live ticks in between)
   useEffect(() => {
     if (!isListed) return;
     void fetchRealExchangeQuote(timeframe, false);
 
     if (!isAutoRefresh) return;
     const interval = setInterval(() => {
-      void fetchRealExchangeQuote(timeframe, true);
-    }, 30000);
+      void fetchRealExchangeQuote(timeframe, false);
+    }, 300_000);
 
     return () => clearInterval(interval);
   }, [isListed, timeframe, isAutoRefresh, fetchRealExchangeQuote]);
@@ -459,25 +460,41 @@ export const LiveStockTracker: React.FC<LiveStockTrackerProps> = ({
             <div className={`p-2 rounded border ${isDark ? 'bg-slate-800/40 border-slate-700/50' : 'bg-slate-50 border-slate-200'}`}>
               <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Volume</span>
               <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
-                {(liveData.volumeShares / 100000).toFixed(2)} L
+                {liveData.volumeShares > 0 ? (
+                  `${(liveData.volumeShares / 100000).toFixed(2)} L`
+                ) : (
+                  <span className="text-[10px] font-sans font-normal text-slate-400">N/A (Awaiting Exchange Feed)</span>
+                )}
               </span>
             </div>
             <div className={`p-2 rounded border ${isDark ? 'bg-slate-800/40 border-slate-700/50' : 'bg-slate-50 border-slate-200'}`}>
               <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Turnover</span>
               <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
-                ₹{liveData.turnoverCr.toFixed(2)} Cr
+                {liveData.turnoverCr > 0 ? (
+                  formatIndianCurrency(liveData.turnoverCr, 'Cr')
+                ) : (
+                  <span className="text-[10px] font-sans font-normal text-slate-400">N/A (Awaiting Exchange Feed)</span>
+                )}
               </span>
             </div>
             <div className={`p-2 rounded border ${isDark ? 'bg-slate-800/40 border-slate-700/50' : 'bg-slate-50 border-slate-200'}`}>
               <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>VWAP</span>
               <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
-                ₹{liveData.vwap.toFixed(2)}
+                {liveData.vwap > 0 ? (
+                  `₹${liveData.vwap.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                ) : (
+                  <span className="text-[10px] font-sans font-normal text-slate-400">N/A (Awaiting Exchange Feed)</span>
+                )}
               </span>
             </div>
             <div className={`p-2 rounded border ${isDark ? 'bg-slate-800/40 border-slate-700/50' : 'bg-slate-50 border-slate-200'}`}>
               <span className={`text-[10px] block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Market Cap</span>
               <span className="font-mono font-bold text-slate-800 dark:text-slate-100">
-                ₹{(liveData.marketCapCr * scalar).toLocaleString()} {unitLabel}
+                {liveData.marketCapCr > 0 ? (
+                  formatIndianCurrency(liveData.marketCapCr * scalar, unitLabel)
+                ) : (
+                  <span className="text-[10px] font-sans font-normal text-slate-400">N/A (Awaiting Exchange Feed)</span>
+                )}
               </span>
             </div>
           </div>

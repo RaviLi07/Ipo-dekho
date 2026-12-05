@@ -54,7 +54,15 @@ export const PriceAlertToastStack: React.FC<PriceAlertToastStackProps> = ({
                           : 'bg-amber-500/20 text-amber-500'
                       }`}
                     >
-                      {isEntry ? 'Entry Target Hit' : 'Exit Target Hit'}
+                      {alert.alertType === 'ENTRY'
+                        ? 'Entry Target Hit'
+                        : alert.alertType === 'EXIT'
+                        ? 'Exit Target Hit'
+                        : alert.alertType === 'QIB_DAY3_SURGE'
+                        ? 'QIB Surge Alert'
+                        : alert.alertType === 'GMP_THRESHOLD'
+                        ? 'GMP Threshold Hit'
+                        : 'Allotment Published'}
                     </span>
                     <span className={`text-[10px] font-mono ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                       {alert.exchangeName}: {alert.ticker}
@@ -76,21 +84,27 @@ export const PriceAlertToastStack: React.FC<PriceAlertToastStackProps> = ({
             </div>
 
             <div
-              className={`mt-2.5 p-2 rounded-lg border text-xs font-mono flex items-center justify-between tabular-nums ${
+              className={`mt-2.5 p-2 rounded-lg border text-xs font-mono flex items-center justify-between gap-2 tabular-nums ${
                 isDark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200'
               }`}
             >
-              <span className="flex items-center gap-1">
-                {alert.condition === 'ABOVE_OR_EQUAL' ? (
-                  <TrendingUp className="h-3.5 w-3.5 text-emerald-500" />
-                ) : (
-                  <TrendingDown className="h-3.5 w-3.5 text-rose-500" />
-                )}
-                Target {alert.condition === 'ABOVE_OR_EQUAL' ? '≥' : '≤'} ₹{alert.targetPrice.toFixed(2)}
-              </span>
-              <span className="font-bold text-emerald-500">
-                CMP ₹{(alert.triggeredPrice ?? alert.targetPrice).toFixed(2)}
-              </span>
+              {alert.triggeredMetricLabel ? (
+                <span className="font-semibold text-emerald-500">{alert.triggeredMetricLabel}</span>
+              ) : (
+                <>
+                  <span className="flex items-center gap-1">
+                    {alert.condition === 'ABOVE_OR_EQUAL' ? (
+                      <TrendingUp className="h-3.5 w-3.5 text-emerald-500" />
+                    ) : (
+                      <TrendingDown className="h-3.5 w-3.5 text-rose-500" />
+                    )}
+                    Target {alert.condition === 'ABOVE_OR_EQUAL' ? '≥' : '≤'} ₹{alert.targetPrice.toFixed(2)}
+                  </span>
+                  <span className="font-bold text-emerald-500">
+                    CMP ₹{(alert.triggeredPrice ?? alert.targetPrice).toFixed(2)}
+                  </span>
+                </>
+              )}
             </div>
 
             {alert.note && (

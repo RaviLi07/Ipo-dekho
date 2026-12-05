@@ -2080,7 +2080,12 @@ export const RECENT_AND_UPCOMING_IPOS: IPORecord[] = [
         rhpCitation: 'RHP Page 62, Risk Factor 28',
       },
     ],
-    subscriptions: [],
+    subscriptions: [
+      { category: 'Qualified Institutional Buyers (QIB)', quotaPercentage: '75%', sharesOffered: 400000000, sharesBid: 1328000000, multiplier: 3.32, amountBidCr: 14342.4 },
+      { category: 'Non-Institutional Investors (NII)', quotaPercentage: '15%', sharesOffered: 80000000, sharesBid: 64800000, multiplier: 0.81, amountBidCr: 699.84 },
+      { category: 'Retail Individual Investors (RII)', quotaPercentage: '10%', sharesOffered: 53333333, sharesBid: 183466665, multiplier: 3.44, amountBidCr: 1981.44 },
+      { category: 'Overall Total Subscription', quotaPercentage: '100%', sharesOffered: 593167575, sharesBid: 1435465531, multiplier: 2.42, amountBidCr: 15503.03 },
+    ],
     anchorInvestors: [
       { name: 'Life Insurance Corporation of India (LIC)', category: 'Insurance', sharesAllocated: 125000000, allocationAmountCr: 1350.0, allocationPrice: 108.0, percentOfAnchorBook: 33.75 },
       { name: 'GIC Singapore Private Limited', category: 'AIF / Sovereign', sharesAllocated: 65000000, allocationAmountCr: 702.0, allocationPrice: 108.0, percentOfAnchorBook: 17.55 },
@@ -2088,8 +2093,8 @@ export const RECENT_AND_UPCOMING_IPOS: IPORecord[] = [
       { name: 'HDFC Mutual Fund', category: 'Mutual Fund', sharesAllocated: 48000000, allocationAmountCr: 518.4, allocationPrice: 108.0, percentOfAnchorBook: 12.96 },
     ],
     gmpQuotes: [
-      { source: 'InvestorGain Unofficial Tracker', sourceUrl: 'https://investorgain.com/ipo/ntpc-green-energy-gmp', gmp: 14.0, kostak: 450, subjectToSauda: 1800, lastUpdated: 'Active Bidding Window', status: 'ACTIVE' },
-      { source: 'Chittorgarh Grey Desk', sourceUrl: 'https://chittorgarh.com/ipo/ntpc-green-energy', gmp: 13.5, lastUpdated: 'Active Bidding Window', status: 'ACTIVE' },
+      { source: 'InvestorGain Unofficial Tracker', sourceUrl: 'https://investorgain.com/ipo/ntpc-green-energy-gmp', gmp: 14.0, kostak: 450, subjectToSauda: 1800, lastUpdated: 'Post-Listing Benchmark', status: 'DELAYED' },
+      { source: 'Chittorgarh Grey Desk', sourceUrl: 'https://chittorgarh.com/ipo/ntpc-green-energy', gmp: 13.5, lastUpdated: 'Post-Listing Benchmark', status: 'DELAYED' },
     ],
     gmpHistory: [
       { date: '2024-11-12', gmp: 10.0, source: 'InvestorGain' },

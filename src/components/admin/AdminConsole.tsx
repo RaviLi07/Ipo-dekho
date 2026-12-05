@@ -67,14 +67,22 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [provenanceFilter, setProvenanceFilter] = useState<'ALL' | DataProvenanceTag>('ALL');
+  const [demoSandboxEnabled, setDemoSandboxEnabled] = useState(false);
   const [selectedCin, setSelectedCin] = useState<string>(() => allIPOs[0]?.company.cin || '');
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+
+  const syntheticDemoCount = useMemo(
+    () => allIPOs.filter((ipo) => inferProvenanceTag(ipo) === 'SYNTHETIC_DEMO').length,
+    [allIPOs]
+  );
 
   const filteredIPOs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allIPOs.filter((ipo) => {
       const tag = inferProvenanceTag(ipo);
+      // Strictly quarantine SYNTHETIC_DEMO unless Demo Sandbox toggle is explicitly enabled
+      if (!demoSandboxEnabled && tag === 'SYNTHETIC_DEMO') return false;
       if (provenanceFilter !== 'ALL' && tag !== provenanceFilter) return false;
       if (q) {
         return (
@@ -86,7 +94,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       }
       return true;
     });
-  }, [allIPOs, searchQuery, provenanceFilter]);
+  }, [allIPOs, searchQuery, provenanceFilter, demoSandboxEnabled]);
 
   const selectedIpo = useMemo(() => {
     const exact = allIPOs.find((i) => i.company.cin.toUpperCase() === selectedCin.toUpperCase());
@@ -304,11 +312,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </div>
           </div>
 
-          {/* Row 2: Horizontal-Scroll Provenance Filter Strip (Never wraps into messy rows on phones) */}
-          <div className="overflow-x-auto no-scrollbar -mx-1 px-1">
-            <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0B0F19] border border-slate-800 min-w-max">
-              {(['ALL', 'RHP_VERIFIED', 'DRHP_FILED', 'DRAFT_AI_PARSED', 'SYNTHETIC_DEMO', 'ARCHIVED'] as const).map(
-                (tag) => (
+          {/* Row 2: Horizontal-Scroll Provenance Filter Strip + Explicit Demo Sandbox Quarantine Toggle */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="overflow-x-auto no-scrollbar -mx-1 px-1">
+              <div className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#0B0F19] border border-slate-800 min-w-max">
+                {(
+                  demoSandboxEnabled
+                    ? (['ALL', 'RHP_VERIFIED', 'DRHP_FILED', 'DRAFT_AI_PARSED', 'SYNTHETIC_DEMO', 'ARCHIVED'] as const)
+                    : (['ALL', 'RHP_VERIFIED', 'DRHP_FILED', 'DRAFT_AI_PARSED', 'ARCHIVED'] as const)
+                ).map((tag) => (
                   <button
                     key={tag}
                     type="button"
@@ -319,11 +331,39 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    {tag === 'ALL' ? `All (${allIPOs.length})` : PROVENANCE_LABELS[tag]}
+                    {tag === 'ALL'
+                      ? `All (${demoSandboxEnabled ? allIPOs.length : allIPOs.length - syntheticDemoCount})`
+                      : PROVENANCE_LABELS[tag]}
                   </button>
-                )
-              )}
+                ))}
+              </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDemoSandboxEnabled((prev) => {
+                  const next = !prev;
+                  if (!next && provenanceFilter === 'SYNTHETIC_DEMO') {
+                    setProvenanceFilter('ALL');
+                  }
+                  return next;
+                });
+              }}
+              className={`px-3 py-1.5 rounded-lg border text-[11px] font-mono font-semibold inline-flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
+                demoSandboxEnabled
+                  ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                  : 'bg-[#0B0F19] border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+              }`}
+              title="Demo Sandbox isolates synthetic/test records from verified NSE/BSE exchange issues"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${demoSandboxEnabled ? 'bg-amber-400 animate-pulse' : 'bg-slate-600'}`}
+              />
+              <span>
+                Demo Sandbox: {demoSandboxEnabled ? 'ON' : 'QUARANTINED'} ({syntheticDemoCount})
+              </span>
+            </button>
           </div>
         </div>
 

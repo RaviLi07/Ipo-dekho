@@ -16,6 +16,7 @@ import {
   formatDebutReturnPct,
   isSafeHttpUrl,
 } from '../../types/admin';
+import { validateIPOBeforePublish } from '../../services/financialMathEngine';
 
 interface AdminTab3LifecycleProps {
   ipo: IPORecord;
@@ -74,7 +75,18 @@ export const AdminTab3Lifecycle: React.FC<AdminTab3LifecycleProps> = ({ ipo, can
 
   const urlValid = isSafeHttpUrl(allotmentCheckUrl);
   const rangeInvalid = num52High > 0 && num52Low > 0 && num52Low > num52High;
-  const canSubmit = canEdit && urlValid && !rangeInvalid;
+  const listedGuardrail =
+    status === 'LISTED'
+      ? validateIPOBeforePublish({
+          ...ipo,
+          issue: {
+            ...ipo.issue,
+            status,
+            priceBandHigh: numFinalIssue > 0 ? numFinalIssue : ipo.issue.priceBandHigh,
+          },
+        })
+      : { valid: true, errors: [], warnings: [] };
+  const canSubmit = canEdit && urlValid && !rangeInvalid && listedGuardrail.valid;
 
   const handleSave = async () => {
     if (!canSubmit) return;
@@ -422,6 +434,20 @@ export const AdminTab3Lifecycle: React.FC<AdminTab3LifecycleProps> = ({ ipo, can
           <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>52W Low (₹{num52Low}) cannot exceed 52W High (₹{num52High}).</span>
+          </div>
+        )}
+
+        {!listedGuardrail.valid && (
+          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200 space-y-1">
+            <div className="font-semibold text-rose-300 flex items-center gap-1.5">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Pre-Publish Guardrail Blocked LISTED Transition:</span>
+            </div>
+            <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+              {listedGuardrail.errors.map((err, i) => (
+                <li key={i}>{err}</li>
+              ))}
+            </ul>
           </div>
         )}
 

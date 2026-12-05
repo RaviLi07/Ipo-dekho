@@ -1,6 +1,7 @@
 import React from 'react';
 import { IPORecord } from '../../types/ipo';
 import { calculateRatios } from '../../services/financialMath';
+import { formatIndianCurrency } from '../../services/financialMathEngine';
 import { useTheme } from '../../context/ThemeContext';
 import { Layers, ShieldAlert, Award, TrendingUp, AlertTriangle, ArrowRight, HelpCircle } from 'lucide-react';
 
@@ -244,7 +245,7 @@ export const RatiosDuPontTab: React.FC<RatiosDuPontTabProps> = ({ ipo, scalar, u
             <div className="flex justify-between items-center">
               <span className={isDark ? 'text-slate-400' : 'text-slate-600'}>Free Cash Flow (FCF)</span>
               <span className="font-mono text-emerald-500 font-bold">
-                ₹{(latestFS.freeCashFlow * scalar).toFixed(2)} {unitLabel}
+                {formatIndianCurrency(latestFS.freeCashFlow * scalar, unitLabel)}
               </span>
             </div>
             <div className="flex justify-between items-center">
@@ -257,8 +258,8 @@ export const RatiosDuPontTab: React.FC<RatiosDuPontTabProps> = ({ ipo, scalar, u
               <span className={isDark ? 'text-slate-400' : 'text-slate-600'}>Net Debt Status</span>
               <span className={`font-mono font-bold ${netDebt <= 0 ? 'text-emerald-500' : 'text-amber-500'}`}>
                 {netDebt <= 0
-                  ? `Net Cash (₹${(Math.abs(netDebt) * scalar).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unitLabel})`
-                  : `Net Debt: ₹${(netDebt * scalar).toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unitLabel}`}
+                  ? `Net Cash (${formatIndianCurrency(Math.abs(netDebt) * scalar, unitLabel)})`
+                  : `Net Debt: ${formatIndianCurrency(netDebt * scalar, unitLabel)}`}
               </span>
             </div>
           </div>

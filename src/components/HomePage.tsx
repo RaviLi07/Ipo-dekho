@@ -20,6 +20,11 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { getCurrentISTClock, getLiveCountdownLabel } from '../services/ipoLifecycleEngine';
+import {
+  formatBrlmDisplay,
+  formatGmpContextLabel,
+  formatIndianCurrency,
+} from '../services/financialMathEngine';
 import type { LiveCellDelta } from '../App';
 
 interface HomePageProps {
@@ -110,7 +115,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   const [boardStatusFilter, setBoardStatusFilter] = useState<'ALL' | 'OPEN' | 'UPCOMING' | 'CLOSED'>('ALL');
   const [boardTypeFilter, setBoardTypeFilter] = useState<'ALL' | 'MAINBOARD' | 'SME'>('ALL');
   const [boardSearch, setBoardSearch] = useState('');
-  const [boardEntriesLimit, setBoardEntriesLimit] = useState<number>(50);
+  const [boardEntriesLimit, setBoardEntriesLimit] = useState<number>(100);
 
   // Screener Directory Category Filter
   const [screenerCategory, setScreenerCategory] = useState<
@@ -661,6 +666,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                   <option value={25}>25</option>
                   <option value={50}>50</option>
                   <option value={100}>100</option>
+                  <option value={200}>200</option>
                 </select>
                 <span>entries</span>
               </div>
@@ -696,7 +702,13 @@ export const HomePage: React.FC<HomePageProps> = ({
                 }`}
               >
                 <tr>
-                  <th className="py-3.5 px-4">Company</th>
+                  <th
+                    className={`py-3.5 px-4 sticky left-0 z-20 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.28)] ${
+                      isDark ? 'bg-[#161E2F]' : 'bg-[#F8F1ED]'
+                    }`}
+                  >
+                    Company
+                  </th>
                   <th className="py-3.5 px-3 text-right">
                     Live GMP <span className={isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}>*</span>
                   </th>
@@ -734,15 +746,28 @@ export const HomePage: React.FC<HomePageProps> = ({
                   const countdown = getLiveCountdownLabel(ipo, nowDate);
                   const delta = liveDeltaMap[ipo.company.cin.toUpperCase()];
                   const boardLabel = getBoardLabel(ipo);
-                  const primaryBrlm = ipo.issue.brlms[0] || 'SEBI Registered BRLM';
-                  const extraBrlmsCount = Math.max(0, ipo.issue.brlms.length - 1);
+                  const brlmDisplay = formatBrlmDisplay(ipo.issue.brlms);
+                  const primaryBrlm = brlmDisplay.primary;
+                  const extraBrlmsCount = brlmDisplay.extraCount;
                   const shortSubTime = formatShortSubTime(ipo.issue.subscriptionUpdatedAt);
+                  const stickyCellBg =
+                    ipo.issue.status === 'OPEN'
+                      ? isDark
+                        ? 'bg-[#2E1928]'
+                        : 'bg-[#FFF0EA]'
+                      : isUpcomingOrOpen
+                      ? isDark
+                        ? 'bg-[#20293E]'
+                        : 'bg-[#FFF8F5]'
+                      : isDark
+                      ? 'bg-[#1B2437]'
+                      : 'bg-white';
 
                   return (
                     <tr
                       key={ipo.company.cin}
                       onClick={() => onSelectIPO(ipo)}
-                      className={`cursor-pointer transition-colors duration-150 ${
+                      className={`group cursor-pointer transition-colors duration-150 ${
                         ipo.issue.status === 'OPEN'
                           ? isDark
                             ? 'bg-[#541A2E]/40 hover:bg-[#541A2E]/65'
@@ -756,8 +781,10 @@ export const HomePage: React.FC<HomePageProps> = ({
                           : 'hover:bg-[#FAF3EF]'
                       }`}
                     >
-                      {/* Company + Mainboard/SME tag */}
-                      <td className="py-3.5 px-4 align-top min-w-[200px]">
+                      {/* Company + Mainboard/SME tag (Sticky on horizontal mobile scroll) */}
+                      <td
+                        className={`py-3.5 px-4 align-top min-w-[185px] sm:min-w-[200px] sticky left-0 z-10 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.25)] transition-colors ${stickyCellBg}`}
+                      >
                         <div className={`font-bold text-xs sm:text-[13px] ${isDark ? 'text-white' : 'text-slate-900'}`}>
                           {ipo.company.name}
                         </div>
@@ -869,11 +896,9 @@ export const HomePage: React.FC<HomePageProps> = ({
                                 )}
                               </div>
                             )}
-                            {primaryGmpQuote?.lastUpdated && (
-                              <div className={`text-[9px] mt-0.5 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                                {primaryGmpQuote.lastUpdated.replace(/^Live\s*•\s*/i, '')}
-                              </div>
-                            )}
+                            <div className={`text-[9px] mt-0.5 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                              {formatGmpContextLabel(ipo.issue.status, primaryGmpQuote?.lastUpdated, isTba)}
+                            </div>
                           </div>
                         ) : (
                           <span className={isDark ? 'text-slate-500' : 'text-slate-400'}>–</span>
@@ -955,11 +980,15 @@ export const HomePage: React.FC<HomePageProps> = ({
                           isDark ? 'text-slate-200' : 'text-slate-800'
                         }`}
                       >
-                        {isTba
-                          ? '–'
-                          : ipo.issue.priceBandLow === ipo.issue.priceBandHigh
-                          ? `₹${ipo.issue.priceBandHigh}`
-                          : `₹${ipo.issue.priceBandLow}–${ipo.issue.priceBandHigh}`}
+                        {isTba ? (
+                          <span className={`text-[10px] font-sans font-medium ${isDark ? 'text-amber-300/90' : 'text-amber-700'}`}>
+                            Price Band Awaited
+                          </span>
+                        ) : ipo.issue.priceBandLow === ipo.issue.priceBandHigh ? (
+                          `₹${ipo.issue.priceBandHigh.toLocaleString('en-IN')}`
+                        ) : (
+                          `₹${ipo.issue.priceBandLow.toLocaleString('en-IN')}–${ipo.issue.priceBandHigh.toLocaleString('en-IN')}`
+                        )}
                       </td>
 
                       {/* Lot */}
@@ -968,7 +997,13 @@ export const HomePage: React.FC<HomePageProps> = ({
                           isDark ? 'text-slate-200' : 'text-slate-800'
                         }`}
                       >
-                        {ipo.issue.lotSize > 0 ? ipo.issue.lotSize.toLocaleString() : '–'}
+                        {ipo.issue.lotSize > 0 ? (
+                          ipo.issue.lotSize.toLocaleString('en-IN')
+                        ) : (
+                          <span className={`text-[10px] font-sans ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            Lot Size Awaited
+                          </span>
+                        )}
                       </td>
 
                       {/* Issue Size */}
@@ -977,15 +1012,23 @@ export const HomePage: React.FC<HomePageProps> = ({
                           isDark ? 'text-slate-200' : 'text-slate-800'
                         }`}
                       >
-                        {ipo.issue.totalIssueSizeCr > 0
-                          ? `₹${(ipo.issue.totalIssueSizeCr * scalar).toLocaleString()} ${currencyUnitLabelShort(unitLabel)}`
-                          : '–'}
+                        {ipo.issue.totalIssueSizeCr > 0 ? (
+                          formatIndianCurrency(ipo.issue.totalIssueSizeCr * scalar, unitLabel)
+                        ) : ipo.company.cin === 'U65990MH1999PLC120918' ||
+                          ipo.company.ticker === 'JIOFIN' ||
+                          /demerg/i.test(ipo.company.businessSummary || '') ? (
+                          <span className={`text-[11px] font-sans ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            N/A (Demerger)
+                          </span>
+                        ) : (
+                          'Awaited'
+                        )}
                       </td>
 
                       {/* Lead Managers */}
                       <td
                         className="py-3.5 px-3 align-top max-w-[180px]"
-                        title={ipo.issue.brlms.join(', ')}
+                        title={brlmDisplay.list.join(', ')}
                       >
                         <div className={`font-medium truncate ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>{primaryBrlm}</div>
                         {extraBrlmsCount > 0 && (
@@ -1016,7 +1059,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                       {/* Check Allotment & Set Price Alert Actions */}
                       <td className="py-3.5 px-4 text-right align-top whitespace-nowrap">
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          {ipo.issue.status === 'LISTED' && (() => {
+                          {(() => {
                             const rowAlerts = getAlertsForCin(ipo.company.cin);
                             const hasTriggered = rowAlerts.some((a) => a.status === 'TRIGGERED');
                             return (
@@ -1026,7 +1069,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                                   e.stopPropagation();
                                   openAlertModal(ipo, 'CREATE');
                                 }}
-                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap transition ${
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-semibold whitespace-nowrap transition cursor-pointer ${
                                   hasTriggered
                                     ? isDark
                                       ? 'bg-amber-950/70 border-amber-500 text-amber-300'
@@ -1039,7 +1082,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                                     ? 'bg-slate-800 border-slate-700 text-amber-300 hover:bg-amber-950/60 hover:border-amber-600'
                                     : 'bg-white border-slate-300 text-amber-700 hover:bg-amber-50 hover:border-amber-400 shadow-2xs'
                                 }`}
-                                title="Set target entry/exit price alert"
+                                title="Set QIB Surge, GMP Threshold, Allotment, or Listed Price Alert"
                               >
                                 {hasTriggered ? (
                                   <BellRing className="h-3 w-3 animate-pulse" />
@@ -1476,7 +1519,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                           </span>
                           <span className="text-blue-600 dark:text-blue-400 font-bold tabular-nums">
                             {ipo.issue.totalIssueSizeCr > 0
-                              ? `₹${(ipo.issue.totalIssueSizeCr * scalar).toLocaleString()} ${unitLabel}`
+                              ? formatIndianCurrency(ipo.issue.totalIssueSizeCr * scalar, unitLabel)
                               : `${ipo.issue.ofsSharesCr} Cr Shares OFS`}
                           </span>
                         </div>
@@ -1525,7 +1568,11 @@ export const HomePage: React.FC<HomePageProps> = ({
                           {latestGmp >= 0 ? '+' : '-'}₹{Math.abs(latestGmp)}
                           {gmpPremiumPct !== null
                             ? ` (${gmpPremiumPct >= 0 ? '+' : ''}${gmpPremiumPct.toFixed(1)}%)`
-                            : ' (Band TBA)'}
+                            : ipo.issue.status === 'LISTED'
+                            ? ' (Post-Listing)'
+                            : ipo.issue.status === 'CLOSED' || ipo.issue.status === 'ALLOTMENT_OUT'
+                            ? ' (Final GMP)'
+                            : ' (Price Band Awaited)'}
                         </span>
                       </div>
                     </div>

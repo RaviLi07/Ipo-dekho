@@ -26,6 +26,9 @@ import { PriceAlertToastStack } from './components/PriceAlertToastStack';
 import { PriceAlertProvider, usePriceAlerts } from './context/PriceAlertContext';
 import { autoResolveAllIPOs, evaluateIPOLifecycle } from './services/ipoLifecycleEngine';
 import { applyPageSEO } from './services/seoManager';
+import { formatIndianCurrency, getIPOSlug } from './services/financialMathEngine';
+import { LegalComplianceModal, LegalTabKey } from './components/LegalComplianceModal';
+import { ScoreMethodologyPopover } from './components/ScoreMethodologyPopover';
 
 export interface LiveCellDelta {
   gmpDir?: 'up' | 'down';
@@ -58,14 +61,20 @@ const AdminConsole = lazy(() =>
 
 function AppContent() {
   const { isDark } = useTheme();
-  const { evaluateAgainstIPOs } = usePriceAlerts();
+  const { evaluateAgainstIPOs, isModalOpen: isPriceAlertModalOpen } = usePriceAlerts();
   const { isAdminView, isAuthenticated, complianceConfig } = useAdmin();
   const initialResolved = autoResolveAllIPOs(ALL_IPOS).ipos;
   const [allIPOs, setAllIPOs] = useState<IPORecord[]>(initialResolved);
+  const allIPOsRef = useRef<IPORecord[]>(initialResolved);
+  allIPOsRef.current = allIPOs;
   const [selectedIPO, setSelectedIPO] = useState<IPORecord | null>(null);
   const [currencyUnit, setCurrencyUnit] = useState<'CR' | 'LAKH'>('CR');
   const [isAllotmentOpen, setIsAllotmentOpen] = useState(false);
   const [allotmentSelectedCin, setAllotmentSelectedCin] = useState<string | undefined>(undefined);
+  const [legalModalState, setLegalModalState] = useState<{ open: boolean; tab: LegalTabKey }>({
+    open: false,
+    tab: 'SEBI_DISCLAIMER',
+  });
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string>('');
   const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
@@ -106,50 +115,52 @@ function AppContent() {
         (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
       )?.multiplier || 0;
 
+    // Compute cell change deltas against latest snapshot OUTSIDE setAllIPOs updater (pure React 19 state updates)
+    const prevSnapshot = allIPOsRef.current;
+    const prevByCin = new Map<string, IPORecord>(prevSnapshot.map((item) => [item.company.cin.toUpperCase(), item]));
+    const nextDeltas: Record<string, LiveCellDelta> = {};
+
+    for (const fresh of remoteIpos) {
+      const key = fresh.company.cin.toUpperCase();
+      const old = prevByCin.get(key);
+      if (!old) continue;
+
+      const oldGmp = old.gmpQuotes[0]?.gmp ?? 0;
+      const newGmp = fresh.gmpQuotes[0]?.gmp ?? 0;
+      const oldSub = getOverallSub(old);
+      const newSub = getOverallSub(fresh);
+      const oldCmp = old.liveQuote?.cmp ?? 0;
+      const newCmp = fresh.liveQuote?.cmp ?? 0;
+
+      const delta: LiveCellDelta = { updatedAt: now };
+      let changed = false;
+
+      if (newGmp !== oldGmp) {
+        delta.gmpDir = newGmp > oldGmp ? 'up' : 'down';
+        changed = true;
+      }
+      if (Math.abs(newSub - oldSub) >= 0.01) {
+        delta.subDir = newSub > oldSub ? 'up' : 'down';
+        changed = true;
+      }
+      if (fresh.issue.status === 'LISTED' && oldCmp > 0 && newCmp > 0 && Math.abs(newCmp - oldCmp) >= 0.01) {
+        delta.cmpDir = newCmp > oldCmp ? 'up' : 'down';
+        changed = true;
+      }
+      if (old.issue.status !== fresh.issue.status) {
+        delta.statusChanged = true;
+        changed = true;
+      }
+      if (changed) {
+        nextDeltas[key] = delta;
+      }
+    }
+
+    if (Object.keys(nextDeltas).length > 0) {
+      setLiveDeltaMap((prevMap) => ({ ...prevMap, ...nextDeltas }));
+    }
+
     setAllIPOs((prev) => {
-      const prevByCin = new Map<string, IPORecord>(prev.map((item) => [item.company.cin.toUpperCase(), item]));
-      const nextDeltas: Record<string, LiveCellDelta> = {};
-
-      for (const fresh of remoteIpos) {
-        const key = fresh.company.cin.toUpperCase();
-        const old = prevByCin.get(key);
-        if (!old) continue;
-
-        const oldGmp = old.gmpQuotes[0]?.gmp ?? 0;
-        const newGmp = fresh.gmpQuotes[0]?.gmp ?? 0;
-        const oldSub = getOverallSub(old);
-        const newSub = getOverallSub(fresh);
-        const oldCmp = old.liveQuote?.cmp ?? 0;
-        const newCmp = fresh.liveQuote?.cmp ?? 0;
-
-        const delta: LiveCellDelta = { updatedAt: now };
-        let changed = false;
-
-        if (newGmp !== oldGmp) {
-          delta.gmpDir = newGmp > oldGmp ? 'up' : 'down';
-          changed = true;
-        }
-        if (Math.abs(newSub - oldSub) >= 0.01) {
-          delta.subDir = newSub > oldSub ? 'up' : 'down';
-          changed = true;
-        }
-        if (fresh.issue.status === 'LISTED' && oldCmp > 0 && newCmp > 0 && Math.abs(newCmp - oldCmp) >= 0.01) {
-          delta.cmpDir = newCmp > oldCmp ? 'up' : 'down';
-          changed = true;
-        }
-        if (old.issue.status !== fresh.issue.status) {
-          delta.statusChanged = true;
-          changed = true;
-        }
-        if (changed) {
-          nextDeltas[key] = delta;
-        }
-      }
-
-      if (Object.keys(nextDeltas).length > 0) {
-        setLiveDeltaMap((prevMap) => ({ ...prevMap, ...nextDeltas }));
-      }
-
       // Keep any custom user-ingested/searched stocks not in remote list
       const customExtras = prev.filter((item) => !remoteByCin.has(item.company.cin.toUpperCase()));
       const resolved = autoResolveAllIPOs([...remoteIpos, ...customExtras]).ipos;
@@ -265,6 +276,10 @@ function AppContent() {
         eventSource.addEventListener('update', handleStreamPayload as EventListener);
         eventSource.onerror = () => {
           sseConnectedRef.current = false;
+          // Close cleanly on proxy drop to prevent noisy browser reconnect error loops; 5-minute cached fetch covers updates
+          if (eventSource && eventSource.readyState === EventSource.CLOSED) {
+            eventSource.close();
+          }
         };
       } catch {
         sseConnectedRef.current = false;
@@ -273,11 +288,11 @@ function AppContent() {
 
     const liveInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      // Poll every 30s if SSE is not active, or every 60s as a consistency backstop
+      // Rely on SSE push stream; only use 5-minute server-cached backstop when SSE is disconnected
       if (!sseConnectedRef.current) {
         void fetchLiveRegistry(false, controller.signal);
       }
-    }, 30_000);
+    }, 300_000);
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
@@ -312,9 +327,26 @@ function AppContent() {
     );
   }, []);
 
-  // Parse URL query parameter for deep linking
+  // Resolve clean /ipo/[slug] path or legacy ?ticker= / ?cin= deep link (including browser back/forward)
   React.useEffect(() => {
-    if (typeof window !== 'undefined') {
+    if (typeof window === 'undefined') return;
+    const resolveFromLocation = () => {
+      const pathname = window.location.pathname;
+      if (pathname.startsWith('/admin')) return;
+      const slugMatch = pathname.match(/^\/ipo\/([^/?#]+)/i);
+      if (slugMatch?.[1]) {
+        const targetSlug = decodeURIComponent(slugMatch[1]).toLowerCase();
+        const found = allIPOs.find(
+          (i) =>
+            getIPOSlug(i) === targetSlug ||
+            i.company.ticker?.toLowerCase() === targetSlug ||
+            i.company.cin.toLowerCase() === targetSlug
+        );
+        if (found) {
+          setSelectedIPO(found);
+          return;
+        }
+      }
       const params = new URLSearchParams(window.location.search);
       const cinParam = params.get('cin');
       const tickerParam = params.get('ticker');
@@ -324,28 +356,28 @@ function AppContent() {
       } else if (tickerParam) {
         const found = allIPOs.find((i) => i.company.ticker?.toUpperCase() === tickerParam.toUpperCase());
         if (found) setSelectedIPO(found);
+      } else if (pathname === '/' || pathname === '') {
+        setSelectedIPO(null);
       }
-    }
+    };
+
+    resolveFromLocation();
+    window.addEventListener('popstate', resolveFromLocation);
+    return () => window.removeEventListener('popstate', resolveFromLocation);
   }, [allIPOs.length]);
 
-  // Keep dynamic page title, meta description, OpenGraph, canonical URL, and JSON-LD in sync
+  // Keep dynamic page title, meta description, OpenGraph, canonical /ipo/[slug] URL, and JSON-LD in sync
   React.useEffect(() => {
     if (isAdminView) {
       document.title = 'Admin Operations Console | IPO Dekho Terminal';
       return;
     }
     applyPageSEO(selectedIPO);
-    if (typeof window !== 'undefined') {
-      const url = new URL(window.location.href);
-      if (selectedIPO) {
-        const key = selectedIPO.company.ticker || selectedIPO.company.cin;
-        url.searchParams.set('ticker', key);
-        url.searchParams.delete('cin');
-      } else {
-        url.searchParams.delete('ticker');
-        url.searchParams.delete('cin');
+    if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/admin')) {
+      const targetPath = selectedIPO ? `/ipo/${encodeURIComponent(getIPOSlug(selectedIPO))}` : '/';
+      if (window.location.pathname !== targetPath || window.location.search) {
+        window.history.replaceState({}, '', targetPath);
       }
-      window.history.replaceState({}, '', url.pathname + url.search);
     }
   }, [isAdminView, selectedIPO?.company.cin, selectedIPO?.liveQuote?.cmp, selectedIPO?.issue.status]);
 
@@ -575,7 +607,7 @@ function AppContent() {
                       : `₹${selectedIPO.issue.priceBandLow} - ₹${selectedIPO.issue.priceBandHigh}`}
                   </span>
                   <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
-                    Lot: {selectedIPO.issue.lotSize > 0 ? `${selectedIPO.issue.lotSize} Shares` : 'TBA'}
+                    Lot: {selectedIPO.issue.lotSize > 0 ? `${selectedIPO.issue.lotSize} Shares` : 'Lot Size Awaited'}
                   </span>
                 </div>
 
@@ -585,15 +617,15 @@ function AppContent() {
                   }`}>
                     Total Issue Size
                   </span>
-                  <span className="text-sm font-bold text-blue-600 dark:text-blue-400 font-mono">
+                  <span className="text-sm font-bold text-blue-600 dark:text-blue-400 font-mono tabular-nums">
                     {selectedIPO.issue.totalIssueSizeCr > 0
-                      ? `₹${(selectedIPO.issue.totalIssueSizeCr * scalar).toLocaleString()} ${unitLabel}`
-                      : `${selectedIPO.issue.ofsSharesCr} Cr Shares (TBA)`}
+                      ? formatIndianCurrency(selectedIPO.issue.totalIssueSizeCr * scalar, unitLabel)
+                      : `${selectedIPO.issue.ofsSharesCr} Cr Shares (Awaited)`}
                   </span>
                   <span className="text-[10px] text-amber-500 font-mono block font-semibold">
                     {selectedIPO.issue.freshIssueAmountCr === 0
                       ? '100% OFS'
-                      : `Fresh: ₹${selectedIPO.issue.freshIssueAmountCr} Cr`}
+                      : `Fresh: ${formatIndianCurrency(selectedIPO.issue.freshIssueAmountCr * scalar, unitLabel)}`}
                   </span>
                 </div>
 
@@ -603,12 +635,26 @@ function AppContent() {
                   }`}>
                     QIB Subscription
                   </span>
-                  <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono">
-                    {selectedIPO.subscriptions.find((s) => s.category.includes('QIB') || s.category.includes('Qualified'))?.multiplier || 0}x
-                  </span>
-                  <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                    Total: {selectedIPO.subscriptions.find((s) => s.category.includes('Overall'))?.multiplier || 0}x
-                  </span>
+                  {(() => {
+                    const qibMult =
+                      selectedIPO.subscriptions.find(
+                        (s) => s.category.includes('QIB') || s.category.includes('Qualified')
+                      )?.multiplier || 0;
+                    const totMult =
+                      selectedIPO.subscriptions.find(
+                        (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
+                      )?.multiplier || 0;
+                    return (
+                      <>
+                        <span className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono">
+                          {qibMult > 0 ? `${qibMult.toFixed(2)}x` : 'N/A (Awaiting Feed)'}
+                        </span>
+                        <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                          Total: {totMult > 0 ? `${totMult.toFixed(2)}x` : 'N/A (Awaiting Feed)'}
+                        </span>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {selectedIPO.liveQuote && selectedIPO.issue.status === 'LISTED' ? (
@@ -640,21 +686,26 @@ function AppContent() {
                     <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                       {!selectedIPO.issue.isPriceBandTba && selectedIPO.issue.priceBandHigh > 0
                         ? `+${(((selectedIPO.gmpQuotes[0]?.gmp || 0) / selectedIPO.issue.priceBandHigh) * 100).toFixed(1)}% Est.`
-                        : 'Band TBA'}
+                        : 'Price Band Awaited'}
                     </span>
                   </div>
                 )}
 
                 <div className={`pl-4 sm:pl-6 border-l hidden sm:block ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
-                  <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
-                    isDark ? 'text-slate-400' : 'text-slate-500'
-                  }`}>
-                    Fundamental Score
-                  </span>
+                  <div className="flex items-center justify-end gap-1">
+                    <span className={`text-[10px] uppercase tracking-wider font-semibold ${
+                      isDark ? 'text-slate-400' : 'text-slate-500'
+                    }`}>
+                      Fundamental Score
+                    </span>
+                    <ScoreMethodologyPopover ipo={selectedIPO} />
+                  </div>
                   <span className="text-sm font-bold text-purple-600 dark:text-purple-400 font-mono">
                     {selectedIPO.scorecard.totalScore}/100
                   </span>
-                  <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Tier 1 Rating</span>
+                  <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                    Quantitative Score (Historical Only)
+                  </span>
                 </div>
               </div>
             </div>
@@ -775,22 +826,33 @@ function AppContent() {
         </Suspense>
       )}
 
-      {/* Listed IPO Price Alerts Modal & Real-Time Toast Prompts */}
-      <Suspense fallback={null}>
-        <PriceAlertModal allIPOs={publicIPOs} onSelectIPO={setSelectedIPO} />
-      </Suspense>
+      {/* Listed IPO Price Alerts Modal (Lazy-loaded only when opened) & Real-Time Toast Prompts */}
+      {isPriceAlertModalOpen && (
+        <Suspense fallback={null}>
+          <PriceAlertModal allIPOs={publicIPOs} onSelectIPO={setSelectedIPO} />
+        </Suspense>
+      )}
       <PriceAlertToastStack allIPOs={publicIPOs} onSelectIPO={setSelectedIPO} />
 
       {/* RBAC Admin Operations Login Gate */}
       <AdminAuthModal />
+
+      {/* Legal & SEBI / DPDP Regulatory Disclosures Modal */}
+      <LegalComplianceModal
+        isOpen={legalModalState.open}
+        initialTab={legalModalState.tab}
+        onClose={() => setLegalModalState((prev) => ({ ...prev, open: false }))}
+        sebiDisclaimerText={complianceConfig.sebiDisclaimerText}
+        gmpDisclaimerText={complianceConfig.gmpDisclaimerText}
+      />
 
       {/* Institutional Legal & Regulatory Footer */}
       <div className="palette-spectrum-bar shrink-0 mt-auto" aria-hidden="true" />
       <footer className={`px-4 lg:px-6 py-6 text-xs transition ${
         isDark ? 'bg-[#161E2F]/95 text-slate-300/80' : 'bg-white/95 text-[#384358]'
       }`}>
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4">
-          <div className="space-y-1 text-center md:text-left">
+        <div className="max-w-7xl mx-auto flex flex-col lg:flex-row items-center justify-between gap-4">
+          <div className="space-y-1 text-center lg:text-left">
             <p className={`font-bold not-italic no-underline font-display tracking-tight ${isDark ? 'text-[#FFA586]' : 'text-[#541A2E]'}`}>
               IPO DEKHO RESEARCH TERMINAL – REGULATORY DATA GOVERNANCE FRAMEWORK
             </p>
@@ -799,12 +861,32 @@ function AppContent() {
             </p>
           </div>
 
-          <div className="flex items-center gap-4 font-mono text-[11px] whitespace-nowrap">
-            <span>SEBI ICDR Compliant</span>
+          <div className="flex flex-wrap items-center justify-center gap-3 sm:gap-4 font-mono text-[11px] whitespace-nowrap">
+            <button
+              type="button"
+              onClick={() => setLegalModalState({ open: true, tab: 'TERMS' })}
+              className="underline decoration-dotted hover:text-emerald-400 transition cursor-pointer"
+            >
+              Terms of Use
+            </button>
             <span>•</span>
-            <span>Ind AS Standards</span>
+            <button
+              type="button"
+              onClick={() => setLegalModalState({ open: true, tab: 'PRIVACY' })}
+              className="underline decoration-dotted hover:text-emerald-400 transition cursor-pointer"
+            >
+              Privacy Policy (DPDP 2023)
+            </button>
             <span>•</span>
-            <span>INR ({currencyUnit === 'CR' ? '₹ Crores' : '₹ Lakhs'})</span>
+            <button
+              type="button"
+              onClick={() => setLegalModalState({ open: true, tab: 'SEBI_DISCLAIMER' })}
+              className="underline decoration-dotted hover:text-emerald-400 transition cursor-pointer"
+            >
+              SEBI &amp; Exchange Disclaimer
+            </button>
+            <span className="hidden sm:inline">•</span>
+            <span className="hidden sm:inline">INR ({currencyUnit === 'CR' ? '₹ Crores' : '₹ Lakhs'})</span>
           </div>
         </div>
       </footer>

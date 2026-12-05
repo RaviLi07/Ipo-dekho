@@ -182,9 +182,11 @@ export const PublicCardPreviewDrawer: React.FC<PublicCardPreviewDrawerProps> = (
               <span className="text-slate-300">
                 {ipo.issue.status === 'LISTED' && lq
                   ? `₹${lq.cmp.toFixed(2)}`
-                  : upper > 0
-                  ? `₹${upper} (Band)`
-                  : 'TBA'}
+                  : ipo.issue.isPriceBandTba || upper <= 0
+                  ? 'TBA'
+                  : ipo.issue.status === 'CLOSED' || ipo.issue.status === 'ALLOTMENT_OUT'
+                  ? `₹${upper}`
+                  : `₹${upper} (Band)`}
               </span>
               {ipo.issue.status === 'LISTED' && lq && (
                 <>

@@ -16,12 +16,21 @@ const ThemeContext = createContext<ThemeContextType>({
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem('bharat_ipo_theme');
-    return (saved === 'light' || saved === 'dark') ? saved : 'dark';
+    if (typeof window === 'undefined') return 'dark';
+    try {
+      const saved = window.localStorage.getItem('bharat_ipo_theme');
+      return saved === 'light' || saved === 'dark' ? saved : 'dark';
+    } catch {
+      return 'dark';
+    }
   });
 
   useEffect(() => {
-    localStorage.setItem('bharat_ipo_theme', theme);
+    try {
+      window.localStorage.setItem('bharat_ipo_theme', theme);
+    } catch {
+      // Ignore restricted storage contexts
+    }
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');

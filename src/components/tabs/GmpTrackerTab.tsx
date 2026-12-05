@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
+import { formatGmpContextLabel } from '../../services/financialMathEngine';
 import {
   AlertTriangle,
   ExternalLink,
@@ -195,7 +196,9 @@ export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
                       <td className={`p-3 text-right font-bold ${estPremiumPct >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
                         {isTba ? '–' : `${estPremiumPct >= 0 ? '+' : ''}${estPremiumPct.toFixed(1)}%`}
                       </td>
-                      <td className={`p-3 text-right text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>{q.lastUpdated}</td>
+                      <td className={`p-3 text-right text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                        {formatGmpContextLabel(issue.status, q.lastUpdated, isTba)}
+                      </td>
                     </tr>
                   );
                 })
@@ -370,7 +373,7 @@ export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
 
                       <td className="p-3 text-right">
                         {isTba || item.issue.lotSize <= 0
-                          ? 'TBA'
+                          ? 'Lot Size Awaited'
                           : `${item.issue.lotSize} (₹${(item.issue.lotSize * item.issue.priceBandHigh).toLocaleString('en-IN')})`}
                       </td>
 

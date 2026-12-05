@@ -8,9 +8,9 @@ import React, {
   useRef,
 } from 'react';
 import { IPORecord } from '../types/ipo';
-import { CreatePriceAlertInput, PriceAlert } from '../types/priceAlert';
+import { CreatePriceAlertInput, PriceAlert, PriceAlertType } from '../types/priceAlert';
 
-const STORAGE_KEY = 'ipo_dekho_price_alerts_v1';
+const STORAGE_KEY = 'ipo_dekho_price_alerts_v2';
 const PREFS_STORAGE_KEY = 'ipo_dekho_price_alert_prefs_v1';
 
 interface AlertPreferences {
@@ -47,6 +47,21 @@ interface PriceAlertContextValue {
 
 const PriceAlertContext = createContext<PriceAlertContextValue | null>(null);
 
+function mapServerTriggerToClientType(triggerType: string): PriceAlertType {
+  if (triggerType === 'PRICE_ENTRY') return 'ENTRY';
+  if (triggerType === 'PRICE_EXIT') return 'EXIT';
+  if (triggerType === 'QIB_DAY3_SURGE') return 'QIB_DAY3_SURGE';
+  if (triggerType === 'GMP_THRESHOLD') return 'GMP_THRESHOLD';
+  if (triggerType === 'ALLOTMENT_OUT') return 'ALLOTMENT_OUT';
+  return 'ENTRY';
+}
+
+function mapClientTypeToServerTrigger(alertType: PriceAlertType): string {
+  if (alertType === 'ENTRY') return 'PRICE_ENTRY';
+  if (alertType === 'EXIT') return 'PRICE_EXIT';
+  return alertType;
+}
+
 function loadStoredAlerts(): PriceAlert[] {
   if (typeof window === 'undefined') return [];
   try {
@@ -54,16 +69,7 @@ function loadStoredAlerts(): PriceAlert[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is PriceAlert =>
-        Boolean(
-          item &&
-            typeof item.id === 'string' &&
-            typeof item.cin === 'string' &&
-            typeof item.targetPrice === 'number' &&
-            item.targetPrice > 0
-        )
-    );
+    return parsed.filter((item): item is PriceAlert => Boolean(item && typeof item.id === 'string' && typeof item.cin === 'string'));
   } catch {
     return [];
   }
@@ -80,9 +86,7 @@ function loadStoredPrefs(): AlertPreferences {
     return {
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
       browserNotificationsEnabled:
-        typeof parsed.browserNotificationsEnabled === 'boolean'
-          ? parsed.browserNotificationsEnabled
-          : false,
+        typeof parsed.browserNotificationsEnabled === 'boolean' ? parsed.browserNotificationsEnabled : false,
     };
   } catch {
     return { soundEnabled: true, browserNotificationsEnabled: false };
@@ -96,9 +100,7 @@ function playAlertChime(): void {
     if (!AudioCtx) return;
     const ctx = new AudioCtx();
     const now = ctx.currentTime;
-
-    const notes = [880, 1174.66]; // Crisp A5 -> D6 market chime
-    notes.forEach((freq, idx) => {
+    [880, 1174.66].forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
@@ -112,23 +114,24 @@ function playAlertChime(): void {
       osc.stop(now + idx * 0.12 + 0.3);
     });
   } catch {
-    // Ignore browser autoplay restrictions gracefully
+    // Ignore autoplay blocks
   }
 }
 
-function dispatchBrowserNotification(alert: PriceAlert, cmp: number): void {
+function dispatchBrowserNotification(alert: PriceAlert): void {
   if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
   if (Notification.permission !== 'granted') return;
   try {
-    const actionLabel = alert.alertType === 'ENTRY' ? 'Entry Target Hit' : 'Exit Target Hit';
-    const conditionWord = alert.condition === 'ABOVE_OR_EQUAL' ? 'reached / crossed above' : 'dropped to / below';
-    new Notification(`${actionLabel}: ${alert.companyName} (${alert.ticker})`, {
-      body: `${alert.exchangeName} CMP ₹${cmp.toFixed(2)} ${conditionWord} your target ₹${alert.targetPrice.toFixed(2)}.${alert.note ? ` Note: ${alert.note}` : ''}`,
+    const body =
+      alert.triggeredMetricLabel ||
+      `${alert.exchangeName} target reached for ${alert.companyName} (${alert.ticker}).`;
+    new Notification(`IPO Dekho Alert: ${alert.companyName}`, {
+      body,
       icon: '/favicon.ico',
       tag: `ipo-dekho-alert-${alert.id}`,
     });
   } catch {
-    // Some embedded contexts restrict Notification constructor
+    // Ignore restricted contexts
   }
 }
 
@@ -142,14 +145,61 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | 'unsupported'
   >(() => {
-    if (typeof window === 'undefined' || typeof Notification === 'undefined') {
-      return 'unsupported';
-    }
+    if (typeof window === 'undefined' || typeof Notification === 'undefined') return 'unsupported';
     return Notification.permission;
   });
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const alertsRef = useRef(alerts);
+  alertsRef.current = alerts;
+
+  // Hydrate durable server-persisted alerts on mount
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/v1/alerts', { cache: 'no-store' });
+        if (!res.ok) return;
+        const payload = await res.json();
+        if (!active || !payload?.success || !Array.isArray(payload.data)) return;
+        const serverAlerts: PriceAlert[] = payload.data.map((row: any) => ({
+          id: row.id,
+          cin: row.cin,
+          companyName: row.companyName,
+          ticker: row.ticker || '',
+          exchangeName: 'NSE / BSE',
+          alertType: mapServerTriggerToClientType(row.triggerType),
+          condition: row.condition || 'ABOVE_OR_EQUAL',
+          targetPrice: Number(row.thresholdValue) || 0,
+          createdPrice: 0,
+          channel: row.channel || 'WEB_PUSH',
+          email: row.email,
+          note: row.note,
+          status: row.status === 'TRIGGERED' ? 'TRIGGERED' : 'ACTIVE',
+          createdAt: row.createdAtIso || new Date().toISOString(),
+          triggeredAt: row.triggeredAtIso,
+          triggeredMetricLabel: row.triggeredMetricLabel,
+          acknowledged: row.status !== 'TRIGGERED',
+        }));
+        if (serverAlerts.length > 0) {
+          setAlerts((prev) => {
+            const byId = new Map<string, PriceAlert>();
+            for (const s of serverAlerts) byId.set(s.id, s);
+            for (const p of prev) {
+              if (!byId.has(p.id)) byId.set(p.id, p);
+            }
+            return Array.from(byId.values());
+          });
+        }
+      } catch {
+        // Offline fallback keeps local cache intact
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -178,12 +228,10 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setNotificationPermission('unsupported');
       return;
     }
-
     if (prefsRef.current.browserNotificationsEnabled) {
       setPrefs((prev) => ({ ...prev, browserNotificationsEnabled: false }));
       return;
     }
-
     let perm: NotificationPermission = Notification.permission;
     if (perm === 'default') {
       try {
@@ -193,7 +241,6 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       }
     }
     setNotificationPermission(perm);
-
     if (perm === 'granted') {
       setPrefs((prev) => ({ ...prev, browserNotificationsEnabled: true }));
     }
@@ -214,53 +261,91 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
   const notifyTriggeredBatch = useCallback((newlyTriggered: PriceAlert[]) => {
     if (newlyTriggered.length === 0) return;
-
     setToastAlerts((prev) => {
       const existingIds = new Set(prev.map((t) => t.id));
       const uniqueNew = newlyTriggered.filter((a) => !existingIds.has(a.id));
       return [...uniqueNew, ...prev].slice(0, 5);
     });
-
-    if (prefsRef.current.soundEnabled) {
-      playAlertChime();
-    }
+    if (prefsRef.current.soundEnabled) playAlertChime();
     if (prefsRef.current.browserNotificationsEnabled) {
-      newlyTriggered.forEach((alert) => {
-        dispatchBrowserNotification(alert, alert.triggeredPrice ?? alert.targetPrice);
-      });
+      newlyTriggered.forEach((alert) => dispatchBrowserNotification(alert));
     }
   }, []);
 
   const addAlert = useCallback(
     (input: CreatePriceAlertInput): PriceAlert => {
-      const target = Number(input.targetPrice.toFixed(2));
-      const createdPrice = Number(input.createdPrice.toFixed(2));
+      const target = Number((input.targetPrice || 0).toFixed(2));
+      const createdPrice = Number((input.createdPrice || 0).toFixed(2));
       const nowIso = new Date().toISOString();
 
+      const isPriceAlert = input.alertType === 'ENTRY' || input.alertType === 'EXIT';
       const isImmediatelyHit =
+        isPriceAlert &&
         createdPrice > 0 &&
         ((input.condition === 'ABOVE_OR_EQUAL' && createdPrice >= target) ||
           (input.condition === 'BELOW_OR_EQUAL' && createdPrice <= target));
 
+      const tempId = `ALR-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
       const newAlert: PriceAlert = {
-        id: `PA-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+        id: tempId,
         cin: input.cin,
         companyName: input.companyName,
         ticker: input.ticker,
-        exchangeName: input.exchangeName || 'NSE',
+        exchangeName: input.exchangeName || 'NSE / BSE',
         alertType: input.alertType,
-        condition: input.condition,
-        targetPrice: target,
+        condition: input.alertType === 'ALLOTMENT_OUT' ? 'EVENT' : input.condition,
+        targetPrice: input.alertType === 'ALLOTMENT_OUT' ? 0 : target,
         createdPrice,
+        channel: input.channel || 'WEB_PUSH',
+        email: input.email?.trim() || undefined,
         note: input.note?.trim() ? input.note.trim().slice(0, 120) : undefined,
         status: isImmediatelyHit ? 'TRIGGERED' : 'ACTIVE',
         createdAt: nowIso,
         triggeredAt: isImmediatelyHit ? nowIso : undefined,
         triggeredPrice: isImmediatelyHit ? createdPrice : undefined,
+        triggeredMetricLabel: isImmediatelyHit
+          ? `CMP ₹${createdPrice.toFixed(2)} crossed target ₹${target.toFixed(2)}`
+          : undefined,
         acknowledged: false,
       };
 
       setAlerts((prev) => [newAlert, ...prev]);
+
+      // Persist durably to backend /api/v1/alerts
+      void fetch('/api/v1/alerts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cin: newAlert.cin,
+          companyName: newAlert.companyName,
+          ticker: newAlert.ticker,
+          triggerType: mapClientTypeToServerTrigger(newAlert.alertType),
+          channel: newAlert.channel,
+          email: newAlert.email || '',
+          condition: newAlert.condition,
+          thresholdValue: newAlert.targetPrice,
+          note: newAlert.note,
+        }),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((payload) => {
+          if (payload?.success && payload.data?.id) {
+            setAlerts((prev) =>
+              prev.map((a) =>
+                a.id === tempId
+                  ? {
+                      ...a,
+                      id: payload.data.id,
+                      status: payload.data.status === 'TRIGGERED' ? 'TRIGGERED' : a.status,
+                      triggeredAt: payload.data.triggeredAtIso || a.triggeredAt,
+                      triggeredMetricLabel: payload.data.triggeredMetricLabel || a.triggeredMetricLabel,
+                    }
+                  : a
+              )
+            );
+          }
+        })
+        .catch(() => {});
 
       if (isImmediatelyHit) {
         notifyTriggeredBatch([newAlert]);
@@ -274,6 +359,7 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const removeAlert = useCallback((id: string) => {
     setAlerts((prev) => prev.filter((a) => a.id !== id));
     setToastAlerts((prev) => prev.filter((t) => t.id !== id));
+    void fetch(`/api/v1/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
   }, []);
 
   const rearmAlert = useCallback((id: string) => {
@@ -285,12 +371,14 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
               status: 'ACTIVE',
               triggeredAt: undefined,
               triggeredPrice: undefined,
+              triggeredMetricLabel: undefined,
               acknowledged: false,
             }
           : a
       )
     );
     setToastAlerts((prev) => prev.filter((t) => t.id !== id));
+    void fetch(`/api/v1/alerts/${encodeURIComponent(id)}/rearm`, { method: 'PATCH' }).catch(() => {});
   }, []);
 
   const acknowledgeAlert = useCallback((id: string) => {
@@ -304,6 +392,12 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   }, []);
 
   const clearTriggeredAlerts = useCallback(() => {
+    const toDelete = alertsRef.current.filter((a) => a.status === 'TRIGGERED');
+    if (toDelete.length > 0) {
+      toDelete.forEach((a) => {
+        void fetch(`/api/v1/alerts/${encodeURIComponent(a.id)}`, { method: 'DELETE' }).catch(() => {});
+      });
+    }
     setAlerts((prev) => prev.filter((a) => a.status !== 'TRIGGERED'));
     setToastAlerts([]);
   }, []);
@@ -316,52 +410,87 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
   const evaluateAgainstIPOs = useCallback(
     (ipos: IPORecord[]) => {
       if (!ipos || ipos.length === 0) return;
+      const currentAlerts = alertsRef.current;
+      if (currentAlerts.length === 0) return;
 
       const byCin = new Map<string, IPORecord>();
       const byTicker = new Map<string, IPORecord>();
       for (const ipo of ipos) {
-        if (ipo.issue.status !== 'LISTED' || !ipo.liveQuote || ipo.liveQuote.cmp <= 0) continue;
         byCin.set(ipo.company.cin.toUpperCase(), ipo);
-        if (ipo.company.ticker) {
-          byTicker.set(ipo.company.ticker.toUpperCase(), ipo);
-        }
+        if (ipo.company.ticker) byTicker.set(ipo.company.ticker.toUpperCase(), ipo);
       }
 
-      if (byCin.size === 0) return;
-
       const newlyTriggered: PriceAlert[] = [];
+      let changed = false;
 
-      setAlerts((prev) => {
-        let changed = false;
-        const next = prev.map((alert) => {
-          if (alert.status !== 'ACTIVE') return alert;
-          const matched =
-            byCin.get(alert.cin.toUpperCase()) ||
-            (alert.ticker ? byTicker.get(alert.ticker.toUpperCase()) : undefined);
-          if (!matched || !matched.liveQuote) return alert;
+      const nextAlerts = currentAlerts.map((alert) => {
+        if (alert.status !== 'ACTIVE') return alert;
+        const matched =
+          byCin.get(alert.cin.toUpperCase()) ||
+          (alert.ticker ? byTicker.get(alert.ticker.toUpperCase()) : undefined);
+        if (!matched) return alert;
 
+        let hit = false;
+        let metricLabel = '';
+        let triggeredValue: number | undefined;
+
+        if (alert.alertType === 'QIB_DAY3_SURGE') {
+          const qib =
+            matched.subscriptions.find(
+              (s) => s.category.toLowerCase().includes('qib') || s.category.toLowerCase().includes('qualified')
+            )?.multiplier || 0;
+          if (qib >= alert.targetPrice && alert.targetPrice > 0) {
+            hit = true;
+            triggeredValue = qib;
+            metricLabel = `QIB subscribed ${qib.toFixed(2)}x (≥ ${alert.targetPrice}x)`;
+          }
+        } else if (alert.alertType === 'GMP_THRESHOLD') {
+          const gmp = matched.gmpQuotes[0]?.gmp;
+          if (gmp !== undefined) {
+            hit =
+              alert.condition === 'BELOW_OR_EQUAL'
+                ? gmp <= alert.targetPrice
+                : gmp >= alert.targetPrice;
+            if (hit) {
+              triggeredValue = gmp;
+              metricLabel = `GMP hit ₹${gmp} (target ${alert.condition === 'BELOW_OR_EQUAL' ? '≤' : '≥'} ₹${alert.targetPrice})`;
+            }
+          }
+        } else if (alert.alertType === 'ALLOTMENT_OUT') {
+          if (matched.issue.status === 'ALLOTMENT_OUT' || matched.issue.status === 'LISTED') {
+            hit = true;
+            metricLabel = `Allotment status active (${matched.issue.status}) via ${matched.issue.registrarName}`;
+          }
+        } else if (matched.issue.status === 'LISTED' && matched.liveQuote && matched.liveQuote.cmp > 0) {
           const cmp = matched.liveQuote.cmp;
-          const hit =
+          hit =
             (alert.condition === 'ABOVE_OR_EQUAL' && cmp >= alert.targetPrice) ||
             (alert.condition === 'BELOW_OR_EQUAL' && cmp <= alert.targetPrice);
+          if (hit) {
+            triggeredValue = cmp;
+            metricLabel = `CMP ₹${cmp.toFixed(2)} crossed target ₹${alert.targetPrice.toFixed(2)}`;
+          }
+        }
 
-          if (!hit) return alert;
+        if (!hit) return alert;
 
-          changed = true;
-          const updated: PriceAlert = {
-            ...alert,
-            exchangeName: matched.liveQuote.exchangeName || alert.exchangeName,
-            status: 'TRIGGERED',
-            triggeredAt: new Date().toISOString(),
-            triggeredPrice: cmp,
-            acknowledged: false,
-          };
-          newlyTriggered.push(updated);
-          return updated;
-        });
-
-        return changed ? next : prev;
+        changed = true;
+        const updated: PriceAlert = {
+          ...alert,
+          exchangeName: matched.liveQuote?.exchangeName || alert.exchangeName,
+          status: 'TRIGGERED',
+          triggeredAt: new Date().toISOString(),
+          triggeredPrice: triggeredValue,
+          triggeredMetricLabel: metricLabel,
+          acknowledged: false,
+        };
+        newlyTriggered.push(updated);
+        return updated;
       });
+
+      if (changed) {
+        setAlerts(nextAlerts);
+      }
 
       if (newlyTriggered.length > 0) {
         notifyTriggeredBatch(newlyTriggered);
@@ -414,8 +543,6 @@ export const PriceAlertProvider: React.FC<{ children: React.ReactNode }> = ({ ch
 
 export function usePriceAlerts(): PriceAlertContextValue {
   const ctx = useContext(PriceAlertContext);
-  if (!ctx) {
-    throw new Error('usePriceAlerts must be used within a PriceAlertProvider');
-  }
+  if (!ctx) throw new Error('usePriceAlerts must be used within a PriceAlertProvider');
   return ctx;
 }

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { runDCFModel } from '../../services/financialMath';
+import { formatIndianCurrency } from '../../services/financialMathEngine';
 import { useTheme } from '../../context/ThemeContext';
 import {
   TrendingUp,
@@ -148,7 +149,7 @@ export const ValuationDCFTab: React.FC<ValuationDCFTabProps> = ({ ipo, scalar, u
         <div className={`p-3.5 rounded-lg border transition ${isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200 shadow-xs'}`}>
           <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Post-Issue M-Cap</span>
           <span className={`text-base font-bold font-mono mt-1 block ${isDark ? 'text-white' : 'text-slate-900'}`}>
-            {impliedMcapCr > 0 ? `₹${(impliedMcapCr * scalar).toLocaleString()} ${unitLabel}` : 'TBA'}
+            {impliedMcapCr > 0 ? formatIndianCurrency(impliedMcapCr * scalar, unitLabel) : 'TBA'}
           </span>
           <span className={`text-[10px] font-mono ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
             {issue.isPriceBandTba || issue.priceBandHigh <= 0 ? 'Indicative M-Cap (Band TBA)' : `@₹${issue.priceBandHigh}/share`}
@@ -158,7 +159,7 @@ export const ValuationDCFTab: React.FC<ValuationDCFTabProps> = ({ ipo, scalar, u
         <div className={`p-3.5 rounded-lg border transition ${isDark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200 shadow-xs'}`}>
           <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Enterprise Value (EV)</span>
           <span className="text-base font-bold text-blue-500 dark:text-blue-400 font-mono mt-1 block">
-            {impliedEvCr > 0 ? `₹${(impliedEvCr * scalar).toLocaleString()} ${unitLabel}` : 'TBA'}
+            {impliedEvCr > 0 ? formatIndianCurrency(impliedEvCr * scalar, unitLabel) : 'TBA'}
           </span>
           <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-mono">
             {signedNetDebtCr <= 0 ? 'Net Cash Adjusted' : 'Net Debt Adjusted'}
@@ -539,21 +540,21 @@ export const ValuationDCFTab: React.FC<ValuationDCFTabProps> = ({ ipo, scalar, u
           <div className={`p-4 rounded-lg border text-center ${isDark ? 'bg-slate-800/60 border-slate-700/60' : 'bg-slate-50 border-slate-200'}`}>
             <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>PV of Explicit FCFF</span>
             <span className={`text-base font-bold font-mono mt-1 block ${isDark ? 'text-white' : 'text-slate-900'}`}>
-              ₹{(dcfResult.pvExplicitCr * scalar).toLocaleString()} {unitLabel}
+              {formatIndianCurrency(dcfResult.pvExplicitCr * scalar, unitLabel)}
             </span>
           </div>
 
           <div className={`p-4 rounded-lg border text-center ${isDark ? 'bg-slate-800/60 border-slate-700/60' : 'bg-slate-50 border-slate-200'}`}>
             <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>PV of Terminal Value</span>
             <span className={`text-base font-bold font-mono mt-1 block ${isDark ? 'text-white' : 'text-slate-900'}`}>
-              ₹{(dcfResult.pvTerminalCr * scalar).toLocaleString()} {unitLabel}
+              {formatIndianCurrency(dcfResult.pvTerminalCr * scalar, unitLabel)}
             </span>
           </div>
 
           <div className={`p-4 rounded-lg border text-center ${isDark ? 'bg-slate-800/60 border-slate-700/60' : 'bg-slate-50 border-slate-200'}`}>
             <span className={`text-[10px] uppercase font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>Enterprise Value (EV)</span>
             <span className="text-base font-bold text-blue-600 dark:text-blue-400 font-mono mt-1 block">
-              ₹{(dcfResult.enterpriseValueCr * scalar).toLocaleString()} {unitLabel}
+              {formatIndianCurrency(dcfResult.enterpriseValueCr * scalar, unitLabel)}
             </span>
           </div>
 

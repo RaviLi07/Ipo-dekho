@@ -1,5 +1,6 @@
 import { IPORecord } from '../types/ipo';
 import { getEnrichedFAQs } from './ipoContentEnricher';
+import { getIPOSlug } from './financialMathEngine';
 
 const DEFAULT_TITLE = 'IPO Dekho – Live NSE/BSE IPO Tracker, GMP & RHP Models';
 const DEFAULT_DESCRIPTION =
@@ -47,17 +48,20 @@ function upsertDynamicJsonLd(id: string, payload: Record<string, unknown> | null
 export function applyPageSEO(selectedIPO: IPORecord | null): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
-  const baseUrl = window.location.origin + window.location.pathname;
+  const origin = window.location.origin;
 
   if (!selectedIPO) {
+    const homeUrl = `${origin}/`;
     document.title = DEFAULT_TITLE;
     upsertMeta('name', 'description', DEFAULT_DESCRIPTION);
+    upsertMeta('property', 'og:type', 'website');
     upsertMeta('property', 'og:title', DEFAULT_TITLE);
     upsertMeta('property', 'og:description', DEFAULT_DESCRIPTION);
-    upsertMeta('property', 'og:url', baseUrl);
+    upsertMeta('property', 'og:url', homeUrl);
+    upsertMeta('name', 'twitter:card', 'summary_large_image');
     upsertMeta('name', 'twitter:title', DEFAULT_TITLE);
     upsertMeta('name', 'twitter:description', DEFAULT_DESCRIPTION);
-    upsertCanonical(baseUrl);
+    upsertCanonical(homeUrl);
     upsertDynamicJsonLd('dynamic-ipo-jsonld', null);
     upsertDynamicJsonLd('dynamic-faq-jsonld', null);
     return;
@@ -65,39 +69,44 @@ export function applyPageSEO(selectedIPO: IPORecord | null): void {
 
   const { company, issue, liveQuote, gmpQuotes } = selectedIPO;
   const ticker = company.ticker || company.cin;
-  const canonicalUrl = `${baseUrl}?ticker=${encodeURIComponent(ticker)}`;
+  const slug = getIPOSlug(selectedIPO);
+  const canonicalUrl = `${origin}/ipo/${encodeURIComponent(slug)}`;
   const isListed = issue.status === 'LISTED';
   const isTba = !!issue.isPriceBandTba || issue.priceBandHigh <= 0;
-  const bandText = isTba ? 'Price Band TBA' : `₹${issue.priceBandLow}–₹${issue.priceBandHigh}`;
+  const bandText = isTba ? 'Price Band Awaited' : `₹${issue.priceBandLow}–₹${issue.priceBandHigh}`;
   const gmpVal = gmpQuotes[0]?.gmp || 0;
 
-  const title = isListed && liveQuote
-    ? `${company.name} Share Price ₹${liveQuote.cmp.toFixed(2)} (${liveQuote.exchangeName || 'NSE/BSE'}) | IPO Dekho`
-    : `${company.name} IPO – GMP ₹${gmpVal}, ${bandText}, Financials | IPO Dekho`;
+  const title =
+    isListed && liveQuote
+      ? `${company.name} Share Price ₹${liveQuote.cmp.toFixed(2)} (${liveQuote.exchangeName || 'NSE/BSE'}) | IPO Dekho`
+      : `${company.name} IPO – GMP ₹${gmpVal}, ${bandText}, Financials | IPO Dekho`;
 
-  const description = isListed && liveQuote
-    ? `Live ${liveQuote.exchangeName || 'NSE/BSE'} price for ${company.name} (${ticker}): ₹${liveQuote.cmp.toFixed(2)} (${liveQuote.changePct >= 0 ? '+' : ''}${liveQuote.changePct.toFixed(2)}%). Explore 3-year Ind AS financials, DuPont ROE, peer multiples, and DCF model on IPO Dekho.`
-    : `Analyze ${company.name} IPO (${issue.exchange}): ${bandText}, live GMP ₹${gmpVal}, allotment date ${issue.allotmentDate || issue.listingDate}, RHP risks, financials, and DCF valuation on IPO Dekho.`;
+  const description =
+    isListed && liveQuote
+      ? `Live ${liveQuote.exchangeName || 'NSE/BSE'} price for ${company.name} (${ticker}): ₹${liveQuote.cmp.toFixed(2)} (${liveQuote.changePct >= 0 ? '+' : ''}${liveQuote.changePct.toFixed(2)}%). Explore 3-year Ind AS financials, DuPont ROE, peer multiples, and DCF model on IPO Dekho.`
+      : `Analyze ${company.name} IPO (${issue.exchange}): ${bandText}, indicative GMP ₹${gmpVal}, allotment date ${issue.allotmentDate || issue.listingDate || 'TBA'}, RHP risks, Ind AS financials, and valuation benchmarks on IPO Dekho.`;
 
   document.title = title;
   upsertMeta('name', 'description', description);
+  upsertMeta('property', 'og:type', 'article');
   upsertMeta('property', 'og:title', title);
   upsertMeta('property', 'og:description', description);
   upsertMeta('property', 'og:url', canonicalUrl);
+  upsertMeta('name', 'twitter:card', 'summary_large_image');
   upsertMeta('name', 'twitter:title', title);
   upsertMeta('name', 'twitter:description', description);
   upsertCanonical(canonicalUrl);
 
-  // Corporation / FinancialProduct JSON-LD
+  // Corporation + FinancialProduct JSON-LD
   upsertDynamicJsonLd('dynamic-ipo-jsonld', {
     '@context': 'https://schema.org',
-    '@type': 'Corporation',
+    '@type': ['Corporation', 'FinancialProduct'],
     name: company.legalName || company.name,
     alternateName: company.name,
     tickerSymbol: ticker,
     url: canonicalUrl,
     description: company.businessSummary,
-    industry: company.industry,
+    category: company.industry,
     identifier: company.cin,
     address: {
       '@type': 'PostalAddress',

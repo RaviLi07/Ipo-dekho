@@ -26,6 +26,10 @@ import {
   getEnrichedInstitutionalProfile,
 } from '../../services/ipoContentEnricher';
 import {
+  formatIndianCurrency,
+  formatObjectCategoryLabel,
+} from '../../services/financialMathEngine';
+import {
   BarChart,
   Bar,
   XAxis,
@@ -284,8 +288,8 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                   isDark ? 'bg-emerald-950/20 border-emerald-900/40 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-800'
                 }`}
               >
-                <strong>Fresh Capital Injection:</strong> Primary proceeds of ₹
-                {(issue.freshIssueAmountCr * scalar).toLocaleString()} {unitLabel} (
+                <strong>Fresh Capital Injection:</strong> Primary proceeds of{' '}
+                {formatIndianCurrency(issue.freshIssueAmountCr * scalar, unitLabel)} (
                 {((issue.freshIssueAmountCr / (issue.totalIssueSizeCr || 1)) * 100).toFixed(1)}%) enter company reserves.
               </div>
             )}
@@ -298,12 +302,12 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                     isDark ? 'bg-slate-800/40 border-slate-700/50' : 'bg-slate-50 border-slate-200'
                   }`}
                 >
-                  <div className="flex justify-between items-center text-xs">
-                    <span className="font-semibold text-purple-600 dark:text-purple-400 font-mono text-[11px]">
-                      {obj.category}
+                  <div className="flex justify-between items-center gap-2 text-xs">
+                    <span className="font-semibold text-purple-600 dark:text-purple-400 text-[11px]">
+                      {formatObjectCategoryLabel(obj.category)}
                     </span>
-                    <span className={`font-mono font-bold ${isDark ? 'text-white' : 'text-slate-900'}`}>
-                      ₹{(obj.amountCr * scalar).toLocaleString()} {unitLabel} ({obj.percentage}%)
+                    <span className={`font-mono font-bold tabular-nums shrink-0 ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                      {formatIndianCurrency(obj.amountCr * scalar, unitLabel)} ({obj.percentage}%)
                     </span>
                   </div>
                   <p className={`text-[11px] leading-relaxed ${isDark ? 'text-slate-400' : 'text-slate-600'}`}>
