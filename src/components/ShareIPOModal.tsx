@@ -6,12 +6,10 @@ import {
   Share2,
   Copy,
   Check,
-  ExternalLink,
   MessageCircle,
   Send,
-  Linkedin,
+  Mail,
   Twitter,
-  QrCode,
   FileText,
 } from 'lucide-react';
 
@@ -79,9 +77,10 @@ ${shareableUrl}`;
     window.open(`https://t.me/share/url?url=${encodeURIComponent(shareableUrl)}&text=${text}`, '_blank');
   };
 
-  const shareLinkedIn = () => {
-    window.open(`https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(shareableUrl)}`, '_blank');
-  };
+  const gmailSubject = encodeURIComponent(
+    `IPO Dekho Research Dossier: ${ipo.company.name} (${ipo.company.ticker || ipo.issue.exchange})`
+  );
+  const gmailShareUrl = `https://mail.google.com/mail/?view=cm&fs=1&su=${gmailSubject}&body=${encodeURIComponent(formattedBrief)}`;
 
   const shareTwitter = () => {
     const tweetText = encodeURIComponent(`Comprehensive IPO Analysis for ${ipo.company.name} (${ipo.company.ticker || 'NSE/BSE'}). View audited Ind AS financials, DuPont ratios, and GMP tracking on IPO Dekho Terminal:`);
@@ -190,13 +189,15 @@ ${shareableUrl}`;
               <span>Telegram</span>
             </button>
 
-            <button
-              onClick={shareLinkedIn}
-              className="flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition"
+            <a
+              href={gmailShareUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-[#EA4335] hover:bg-[#D33426] text-white text-xs font-semibold transition"
             >
-              <Linkedin className="h-3.5 w-3.5" />
-              <span>LinkedIn</span>
-            </button>
+              <Mail className="h-3.5 w-3.5" />
+              <span>Gmail</span>
+            </a>
 
             <button
               onClick={shareTwitter}

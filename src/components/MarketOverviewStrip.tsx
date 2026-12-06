@@ -23,7 +23,7 @@ export const MarketOverviewStrip: React.FC<MarketOverviewStripProps> = ({ ipos, 
 
   return (
     <div
-      className={`border-b px-4 lg:px-6 py-2 text-xs transition ${
+      className={`border-b px-5 sm:px-6 lg:px-8 py-3 text-xs transition ${
         isDark
           ? 'bg-gradient-to-r from-[#541A2E]/90 via-[#242F49]/95 to-[#161E2F]/95 border-[#384358]'
           : 'bg-gradient-to-r from-[#FFF0EA] via-[#FDF7F4] to-[#F4EFEF] border-[#E9DCD6] text-[#161E2F]'

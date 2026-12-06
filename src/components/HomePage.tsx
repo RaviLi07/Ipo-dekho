@@ -323,26 +323,29 @@ export const HomePage: React.FC<HomePageProps> = ({
       <div
         ref={heroRef}
         onMouseMove={handleHeroMouseMove}
-        className={`hero-spotlight energy-beam relative rounded-2xl border p-6 sm:p-8 transition overflow-hidden ${
+        className={`hero-spotlight relative rounded-2xl border p-6 sm:p-8 transition ${
           isDark
             ? 'bg-gradient-to-br from-[#161E2F] via-[#242F49] to-[#541A2E] border-[#384358] shadow-2xl shadow-black/50'
             : 'bg-gradient-to-br from-white via-[#FFF5F0] to-[#FFE1D4]/85 border-[#E9D7CF] shadow-md shadow-[#541A2E]/8'
         }`}
       >
-        {/* Lightweight GPU-composited drifting aurora blobs */}
+        {/* Clipped backdrop layer for aurora blobs, spotlight & top energy beam so dropdowns never clip */}
         <div
           aria-hidden="true"
-          className={`aurora-orb-a pointer-events-none absolute -top-24 -right-16 h-80 w-80 rounded-full blur-3xl ${
-            isDark ? 'bg-[#B51A2B]/55' : 'bg-[#FFA586]/55'
-          }`}
-        />
-        <div
-          aria-hidden="true"
-          className={`aurora-orb-b pointer-events-none absolute -bottom-24 right-1/4 h-72 w-72 rounded-full blur-3xl ${
-            isDark ? 'bg-[#FFA586]/32' : 'bg-[#B51A2B]/18'
-          }`}
-        />
-        <div aria-hidden="true" className="hero-spotlight-glow" />
+          className="energy-beam pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
+        >
+          <div
+            className={`aurora-orb-a absolute -top-24 -right-16 h-80 w-80 rounded-full blur-3xl ${
+              isDark ? 'bg-[#B51A2B]/55' : 'bg-[#FFA586]/55'
+            }`}
+          />
+          <div
+            className={`aurora-orb-b absolute -bottom-24 right-1/4 h-72 w-72 rounded-full blur-3xl ${
+              isDark ? 'bg-[#FFA586]/32' : 'bg-[#B51A2B]/18'
+            }`}
+          />
+          <div className="hero-spotlight-glow" />
+        </div>
 
         <div className="relative z-10 space-y-5">
           <div className="max-w-4xl space-y-4">
@@ -357,10 +360,13 @@ export const HomePage: React.FC<HomePageProps> = ({
 
             <h1
               className={`font-display text-2xl sm:text-4xl font-extrabold tracking-tight leading-[1.15] ${
-                isDark ? 'headline-accent-dark' : 'headline-accent-light'
+                isDark ? 'text-white' : 'text-[#161E2F]'
               }`}
             >
-              Live NSE/BSE IPO Tracker, GMP Watchboard &amp; Institutional RHP Models
+              Live NSE/BSE IPO Tracker, GMP Watchboard{' '}
+              <span className={isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}>
+                &amp; Institutional RHP Models
+              </span>
             </h1>
 
             <p
@@ -402,11 +408,24 @@ export const HomePage: React.FC<HomePageProps> = ({
               </strong>
               ), and benchmark NSE/BSE equities with 3-year Ind AS statements, DuPont ROE, and downloadable Excel models.
             </p>
+          </div>
 
-            {/* Centralized Search Box */}
-            <div className="pt-1">
-              <IPOSearchBar ipos={ipos} onSelectIPO={onSelectIPO} onStockFetched={onStockFetched} autoFocus={false} />
-            </div>
+          {/* Full-Width Centralized Search Box aligned with the 3-card Market Pulse Strip below */}
+          <div
+            className={`w-full rounded-2xl p-3.5 sm:p-4 border backdrop-blur-md transition ${
+              isDark
+                ? 'bg-[#111827]/75 border-[#384358]/85 shadow-xl shadow-black/25'
+                : 'bg-white/90 border-[#E6D5CE] shadow-sm shadow-[#541A2E]/6'
+            }`}
+          >
+            <IPOSearchBar
+              ipos={ipos}
+              onSelectIPO={onSelectIPO}
+              onStockFetched={onStockFetched}
+              variant="hero"
+              showQuickPills={true}
+              autoFocus={false}
+            />
           </div>
 
           {/* Interactive 3-Zone Quick-Filter Market Pulse Strip (Showcases all 6 palette swatches functionally) */}

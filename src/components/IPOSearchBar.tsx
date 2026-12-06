@@ -11,7 +11,20 @@ interface IPOSearchBarProps {
   onStockFetched?: (ipo: IPORecord) => void;
   className?: string;
   autoFocus?: boolean;
+  variant?: 'header' | 'hero';
+  showQuickPills?: boolean;
 }
+
+const HERO_QUICK_TICKERS = [
+  { label: 'Watrana Rentals', query: 'WATRANA' },
+  { label: 'Mahanadi Coalfields', query: 'MCL' },
+  { label: 'Jio Platforms', query: 'JIOPLAT' },
+  { label: 'Waaree Energies', query: 'WAAREEENER' },
+  { label: 'Reliance', query: 'RELIANCE' },
+  { label: 'TCS', query: 'TCS' },
+  { label: 'HDFC Bank', query: 'HDFCBANK' },
+  { label: 'Zomato', query: 'ZOMATO' },
+];
 
 const POPULAR_TICKERS = [
   { label: 'Watrana Rentals', query: 'WATRANA' },
@@ -73,7 +86,10 @@ export const IPOSearchBar: React.FC<IPOSearchBarProps> = ({
   onStockFetched,
   className = '',
   autoFocus = false,
+  variant = 'header',
+  showQuickPills = true,
 }) => {
+  const isHero = variant === 'hero';
   const { isDark } = useTheme();
   const [searchTerm, setSearchTerm] = useState('');
   const [isOpen, setIsOpen] = useState(false);
@@ -248,9 +264,11 @@ export const IPOSearchBar: React.FC<IPOSearchBarProps> = ({
     <div ref={containerRef} className={`relative ${className}`}>
       {/* Search Input Box */}
       <div className="relative flex items-center">
-        <Search className={`absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 pointer-events-none ${
-          isDark ? 'text-slate-400' : 'text-slate-500'
-        }`} />
+        <Search
+          className={`absolute top-1/2 -translate-y-1/2 pointer-events-none ${
+            isHero ? 'left-3.5 h-4 w-4' : 'left-3 h-3.5 w-3.5'
+          } ${isDark ? 'text-slate-400' : 'text-slate-500'}`}
+        />
         <input
           type="text"
           value={searchTerm}
@@ -261,66 +279,116 @@ export const IPOSearchBar: React.FC<IPOSearchBarProps> = ({
           onFocus={() => setIsOpen(true)}
           onKeyDown={handleKeyDown}
           autoFocus={autoFocus}
-          placeholder="Search all Indian listed companies: Reliance, TCS, HDFC Bank, Dixon, Trent, Suzlon, HAL..."
-          className={`w-full rounded-lg pl-10 pr-20 py-2.5 text-xs focus:outline-none transition font-sans ${
-            isDark
-              ? 'bg-[#161E2F]/90 border border-[#384358] hover:border-[#FFA586]/60 focus:border-[#FFA586] text-slate-100 placeholder-slate-400 shadow-inner'
-              : 'bg-white border border-[#DFCEC7] hover:border-[#B51A2B]/60 focus:border-[#B51A2B] text-[#161E2F] placeholder-slate-400 shadow-xs'
+          placeholder={
+            isHero
+              ? 'Search any Indian IPO, NSE/BSE ticker, or company (e.g. Watrana, Reliance, TCS, HDFC Bank)...'
+              : 'Search all Indian listed companies: Reliance, TCS, HDFC Bank, Dixon, Trent, Suzlon, HAL...'
+          }
+          className={`w-full focus:outline-none transition font-sans ${
+            isHero
+              ? `rounded-xl pl-10 sm:pl-11 pr-28 py-3 sm:py-3.5 text-xs sm:text-sm ${
+                  isDark
+                    ? 'bg-[#0F1624]/95 border border-[#384358] hover:border-[#FFA586]/65 focus:border-[#FFA586] focus:ring-2 focus:ring-[#FFA586]/20 text-slate-100 placeholder-slate-400 shadow-inner'
+                    : 'bg-white border border-[#DFCEC7] hover:border-[#B51A2B]/55 focus:border-[#B51A2B] focus:ring-2 focus:ring-[#B51A2B]/15 text-[#161E2F] placeholder-slate-400 shadow-xs'
+                }`
+              : `rounded-lg pl-10 pr-20 h-10 py-2.5 text-xs leading-normal ${
+                  isDark
+                    ? 'bg-[#161E2F]/90 border border-[#384358] hover:border-[#FFA586]/60 focus:border-[#FFA586] text-slate-100 placeholder-slate-400 shadow-inner'
+                    : 'bg-white border border-[#DFCEC7] hover:border-[#B51A2B]/60 focus:border-[#B51A2B] text-[#161E2F] placeholder-slate-400 shadow-xs'
+                }`
           }`}
         />
-        <div className="absolute right-2 flex items-center gap-1.5">
+        <div className={`absolute flex items-center gap-1.5 ${isHero ? 'right-2' : 'right-2.5'}`}>
           {searchTerm && (
             <button
+              type="button"
               onClick={() => setSearchTerm('')}
-              className={`text-xs px-1.5 py-0.5 rounded ${
+              className={`text-[11px] font-medium px-1.5 py-0.5 rounded transition ${
                 isDark ? 'text-slate-300 hover:text-[#FFA586]' : 'text-[#384358] hover:text-[#B51A2B]'
               }`}
             >
               Clear
             </button>
           )}
-          <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded border hidden sm:inline ${
-            isDark ? 'bg-[#242F49] border-[#384358] text-[#FFA586]/80' : 'bg-[#F8F1ED] border-[#E4D5CE] text-[#541A2E]'
-          }`}>
-            ↵ Enter
-          </span>
+          {isHero ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (filteredCandidates.length > 0) {
+                  handleSelectCandidate(filteredCandidates[0]);
+                } else if (searchTerm.trim()) {
+                  handleFetchFromNSEBSE(searchTerm);
+                } else {
+                  setIsOpen(true);
+                }
+              }}
+              className={`inline-flex items-center gap-1 text-[11px] font-mono font-semibold px-2.5 py-1.5 rounded-lg transition cursor-pointer ${
+                isDark
+                  ? 'bg-[#B51A2B] hover:bg-[#D93845] text-white shadow-xs'
+                  : 'bg-[#161E2F] hover:bg-[#B51A2B] text-white shadow-xs'
+              }`}
+            >
+              <span>Search</span>
+              <span className="opacity-75 hidden sm:inline">↵</span>
+            </button>
+          ) : (
+            <span
+              className={`text-[10px] font-mono px-2 py-0.5 rounded-md border hidden sm:inline ${
+                isDark ? 'bg-[#242F49] border-[#384358] text-[#FFA586]/85' : 'bg-[#F8F1ED] border-[#E4D5CE] text-[#541A2E]'
+              }`}
+            >
+              ↵ Enter
+            </span>
+          )}
         </div>
       </div>
 
-      {/* Quick Discovery Pills */}
-      <div className="flex items-center gap-1.5 mt-2 overflow-x-auto no-scrollbar py-0.5">
-        <span className={`text-[10px] font-mono whitespace-nowrap flex items-center gap-1 ${
-          isDark ? 'text-[#FFA586]/90' : 'text-[#541A2E]'
-        }`}>
-          <Zap className="h-3 w-3 text-[#FFA586]" />
-          <span>Screener:</span>
-        </span>
-        {POPULAR_TICKERS.slice(0, 18).map((t) => (
-          <button
-            key={t.query}
-            type="button"
-            onClick={() => {
-              const match = allMasterCandidates.find((c) =>
-                c.type === 'LOADED'
-                  ? c.data.company.ticker === t.query
-                  : c.data.ticker === t.query
-              );
-              if (match) {
-                handleSelectCandidate(match);
-              } else {
-                handleFetchFromNSEBSE(t.query);
-              }
-            }}
-            className={`text-[10px] px-2.5 py-0.5 rounded-full font-mono whitespace-nowrap transition border ${
-              isDark
-                ? 'bg-[#242F49]/90 hover:bg-[#541A2E] border-[#384358] hover:border-[#FFA586]/60 text-slate-200 hover:text-[#FFA586]'
-                : 'bg-[#FBF7F5] hover:bg-[#FFF0EA] border-[#E4D5CE] hover:border-[#B51A2B]/50 text-[#161E2F] hover:text-[#B51A2B]'
-            }`}
+      {/* Quick Discovery Bar */}
+      {showQuickPills && (
+        <div
+          className={`flex items-center mt-2.5 ${
+            isHero ? 'flex-wrap gap-1.5' : 'gap-2 overflow-x-auto no-scrollbar py-0.5'
+          }`}
+        >
+          <span
+            className={`text-[10.5px] font-mono font-semibold whitespace-nowrap flex items-center gap-1 mr-0.5 ${
+              isHero ? 'uppercase tracking-wider text-[10px]' : ''
+            } ${isDark ? 'text-[#FFA586]/90' : 'text-[#541A2E]'}`}
           >
-            {t.label}
-          </button>
-        ))}
-      </div>
+            <Zap className="h-3 w-3 text-[#FFA586]" />
+            <span>{isHero ? 'Quick Lookup:' : 'Screener:'}</span>
+          </span>
+          {(isHero ? HERO_QUICK_TICKERS : POPULAR_TICKERS.slice(0, 12)).map((t) => (
+            <button
+              key={t.query}
+              type="button"
+              onClick={() => {
+                const match = allMasterCandidates.find((c) =>
+                  c.type === 'LOADED'
+                    ? c.data.company.ticker === t.query
+                    : c.data.ticker === t.query
+                );
+                if (match) {
+                  handleSelectCandidate(match);
+                } else {
+                  handleFetchFromNSEBSE(t.query);
+                }
+              }}
+              className={`font-mono font-medium whitespace-nowrap transition border cursor-pointer ${
+                isHero
+                  ? 'text-[11px] px-2.5 py-1 rounded-md'
+                  : 'text-[10.5px] px-3 py-0.5 rounded-full'
+              } ${
+                isDark
+                  ? 'bg-[#1B2438]/90 hover:bg-[#541A2E] border-[#384358] hover:border-[#FFA586]/60 text-slate-200 hover:text-[#FFA586]'
+                  : 'bg-[#FBF7F5] hover:bg-[#FFF0EA] border-[#E4D5CE] hover:border-[#B51A2B]/50 text-[#161E2F] hover:text-[#B51A2B]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Live Fetch Success Toast */}
       {fetchSuccessToast && (

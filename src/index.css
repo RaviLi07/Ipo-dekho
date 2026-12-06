@@ -184,9 +184,11 @@
   animation: auroraDriftB 16s ease-in-out infinite;
 }
 
-.energy-beam {
-  position: relative;
-  overflow: hidden;
+@layer components {
+  .energy-beam {
+    position: relative;
+    overflow: hidden;
+  }
 }
 
 .energy-beam::before {
@@ -240,19 +242,13 @@
   );
 }
 
-/* Radiant display text gradient */
+/* Crisp high-contrast display headline colors (avoids background-clip: text rendering bugs) */
 .headline-accent-dark {
-  background: linear-gradient(100deg, #FFFFFF 0%, #FFA586 55%, #FF7868 85%, #FFFFFF 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  color: #FFFFFF;
 }
 
 .headline-accent-light {
-  background: linear-gradient(100deg, #161E2F 0%, #242F49 34%, #541A2E 68%, #B51A2B 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+  color: #161E2F;
 }
 
 /* High-performance magnetic card lift with crimson-peach rim glow */
