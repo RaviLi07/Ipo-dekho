@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
 import { BarChart3, CheckCircle2, TrendingUp, AlertCircle, Layers } from 'lucide-react';
+import { getIPOSlug } from '../../services/financialMathEngine';
+import { trackModelInteraction } from '../../services/telemetryTracker';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -134,7 +136,15 @@ export const FinancialsTab: React.FC<FinancialsTabProps> = ({ ipo, scalar, unitL
           ].map((item) => (
             <button
               key={item.id}
-              onClick={() => setStatementView(item.id as 'PL' | 'BS' | 'CF')}
+              onClick={() => {
+                setStatementView(item.id as 'PL' | 'BS' | 'CF');
+                trackModelInteraction({
+                  modelType: `FINANCIALS_${item.id}`,
+                  ipoSlug: getIPOSlug(ipo),
+                  ipoName: ipo.company.name,
+                  action: `switch_statement_${item.id.toLowerCase()}`,
+                });
+              }}
               className={`px-3 py-1.5 rounded-md transition ${
                 statementView === item.id
                   ? 'bg-blue-600 text-white shadow-sm'
@@ -147,10 +157,18 @@ export const FinancialsTab: React.FC<FinancialsTabProps> = ({ ipo, scalar, unitL
         </div>
 
         {/* Reporting Basis & Reconciliation Status */}
-        <div className="flex items-center gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
           <div className={`flex p-0.5 rounded-lg text-[11px] ${isDark ? 'bg-slate-800' : 'bg-slate-100'}`}>
             <button
-              onClick={() => setReportingBasis('CONSOLIDATED')}
+              onClick={() => {
+                setReportingBasis('CONSOLIDATED');
+                trackModelInteraction({
+                  modelType: 'FINANCIALS',
+                  ipoSlug: getIPOSlug(ipo),
+                  ipoName: ipo.company.name,
+                  action: 'basis_consolidated',
+                });
+              }}
               className={`px-2.5 py-1 rounded-md transition ${
                 reportingBasis === 'CONSOLIDATED'
                   ? (isDark ? 'bg-slate-700 text-white font-medium' : 'bg-white text-slate-900 shadow-xs font-medium')
@@ -160,7 +178,15 @@ export const FinancialsTab: React.FC<FinancialsTabProps> = ({ ipo, scalar, unitL
               Consolidated
             </button>
             <button
-              onClick={() => setReportingBasis('STANDALONE')}
+              onClick={() => {
+                setReportingBasis('STANDALONE');
+                trackModelInteraction({
+                  modelType: 'FINANCIALS',
+                  ipoSlug: getIPOSlug(ipo),
+                  ipoName: ipo.company.name,
+                  action: 'basis_standalone',
+                });
+              }}
               className={`px-2.5 py-1 rounded-md transition ${
                 reportingBasis === 'STANDALONE'
                   ? (isDark ? 'bg-slate-700 text-white font-medium' : 'bg-white text-slate-900 shadow-xs font-medium')
@@ -177,7 +203,7 @@ export const FinancialsTab: React.FC<FinancialsTabProps> = ({ ipo, scalar, unitL
               : 'bg-emerald-50 border-emerald-200 text-emerald-700'
           }`}>
             <CheckCircle2 className="h-3.5 w-3.5" />
-            <span>Ind AS Audited (Δ: {bsDelta.toFixed(2)})</span>
+            <span>Source: Restated Ind AS RHP (Δ: {bsDelta.toFixed(2)})</span>
           </div>
         </div>
       </div>
@@ -251,21 +277,21 @@ export const FinancialsTab: React.FC<FinancialsTabProps> = ({ ipo, scalar, unitL
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
+            <table className="w-full min-w-[640px] text-xs text-left">
               <thead className={`font-mono text-[11px] ${
                 isDark ? 'bg-slate-800 text-slate-400' : 'bg-slate-100 text-slate-600'
               }`}>
                 <tr>
-                  <th className="p-3">Line Item</th>
+                  <th className={`p-3 sticky left-0 z-10 ${isDark ? 'bg-slate-800' : 'bg-slate-100'}`}>Line Item</th>
                   {displayPeriods.map((p) => (
-                    <th key={p.fiscalYear} className="p-3 text-right">{p.fiscalYear} ({unitLabel})</th>
+                    <th key={p.fiscalYear} className="p-3 text-right whitespace-nowrap">{p.fiscalYear} ({unitLabel})</th>
                   ))}
-                  <th className="p-3 text-right">
+                  <th className="p-3 text-right whitespace-nowrap">
                     {prev ? `YoY ${latest.fiscalYear} vs ${prev.fiscalYear}` : 'YoY Growth'}
                   </th>
                 </tr>
               </thead>
-              <tbody className={`divide-y font-mono ${
+              <tbody className={`divide-y font-mono tabular-nums ${
                 isDark ? 'divide-slate-800 text-slate-300' : 'divide-slate-200 text-slate-700'
               }`}>
                 <tr>

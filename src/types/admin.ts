@@ -77,9 +77,10 @@ export function isPubliclyVisibleIPO(ipo: IPORecord): boolean {
 
 export function canRoleEditTab(
   role: AdminRole,
-  tab: 'INGESTION' | 'LIVE_OVERRIDE' | 'LIFECYCLE' | 'FINANCIALS' | 'COMPLIANCE'
+  tab: 'INGESTION' | 'LIVE_OVERRIDE' | 'LIFECYCLE' | 'FINANCIALS' | 'COMPLIANCE' | 'ANALYTICS'
 ): boolean {
   if (role === 'SUPER_ADMIN') return true;
+  if (tab === 'ANALYTICS') return true;
   if (role === 'RESEARCH_ANALYST') {
     return tab === 'INGESTION' || tab === 'LIFECYCLE' || tab === 'FINANCIALS';
   }

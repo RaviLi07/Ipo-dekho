@@ -4,6 +4,7 @@ import { IPORecord } from '../types/ipo';
 import { useTheme } from '../context/ThemeContext';
 import { INDIAN_STOCK_MASTER_DIRECTORY, StockMasterItem } from '../data/indianStockMasterIndex';
 import { hydrateStockRecord, synthesizeStockByName } from '../services/stockHydrator';
+import { trackSearchAndFilter } from '../services/telemetryTracker';
 
 interface IPOSearchBarProps {
   ipos: IPORecord[];
@@ -242,6 +243,13 @@ export const IPOSearchBar: React.FC<IPOSearchBarProps> = ({
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
+      if (searchTerm.trim().length >= 2) {
+        trackSearchAndFilter({
+          query: searchTerm.trim(),
+          resultCount: filteredCandidates.length,
+          activeFilters: { surface: variant, category: activeCategory },
+        });
+      }
       if (filteredCandidates.length > 0) {
         handleSelectCandidate(filteredCandidates[0]);
       } else if (searchTerm.trim()) {
@@ -249,6 +257,24 @@ export const IPOSearchBar: React.FC<IPOSearchBarProps> = ({
       }
     }
   };
+
+  // Debounced search telemetry (captures zero-result search gaps cleanly after user pauses typing)
+  const lastLoggedQueryRef = useRef<string>('');
+  useEffect(() => {
+    const q = searchTerm.trim();
+    if (q.length < 2) return;
+    const timer = window.setTimeout(() => {
+      const signature = `${q.toLowerCase()}::${filteredCandidates.length}::${activeCategory}`;
+      if (lastLoggedQueryRef.current === signature) return;
+      lastLoggedQueryRef.current = signature;
+      trackSearchAndFilter({
+        query: q,
+        resultCount: filteredCandidates.length,
+        activeFilters: { surface: variant, category: activeCategory },
+      });
+    }, 750);
+    return () => window.clearTimeout(timer);
+  }, [searchTerm, filteredCandidates.length, activeCategory, variant]);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {

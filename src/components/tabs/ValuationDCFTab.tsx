@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { runDCFModel } from '../../services/financialMath';
-import { formatIndianCurrency } from '../../services/financialMathEngine';
+import { formatIndianCurrency, getIPOSlug } from '../../services/financialMathEngine';
+import { trackModelInteraction } from '../../services/telemetryTracker';
 import { useTheme } from '../../context/ThemeContext';
 import {
   TrendingUp,
@@ -67,6 +68,12 @@ export const ValuationDCFTab: React.FC<ValuationDCFTabProps> = ({ ipo, scalar, u
 
   const handleApplyPreset = (type: 'BASE' | 'BEAR' | 'BULL') => {
     setScenario(type);
+    trackModelInteraction({
+      modelType: 'VALUATION_DCF',
+      ipoSlug: getIPOSlug(ipo),
+      ipoName: ipo.company.name,
+      action: `dcf_preset_${type.toLowerCase()}`,
+    });
     if (type === 'BEAR') {
       setExplicitGrowth(9.0);
       setWacc(13.0);
@@ -228,7 +235,15 @@ export const ValuationDCFTab: React.FC<ValuationDCFTabProps> = ({ ipo, scalar, u
             ].map((m) => (
               <button
                 key={m.key}
-                onClick={() => setSelectedChartMetric(m.key as ValuationMetricKey)}
+                onClick={() => {
+                  setSelectedChartMetric(m.key as ValuationMetricKey);
+                  trackModelInteraction({
+                    modelType: 'VALUATION_DCF',
+                    ipoSlug: getIPOSlug(ipo),
+                    ipoName: ipo.company.name,
+                    action: `peer_metric_${m.key}`,
+                  });
+                }}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-mono transition ${
                   selectedChartMetric === m.key
                     ? 'bg-blue-600 text-white shadow-sm'

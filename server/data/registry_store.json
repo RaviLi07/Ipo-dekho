@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedAtIso": "2026-12-05T16:14:25.626Z",
+  "updatedAtIso": "2026-12-12T05:32:34.111Z",
   "ipos": {},
   "ipo_financials_ind_as": {},
   "anchor_investors": {},
@@ -11,5 +11,25 @@
     "warningBannerText": "SEBI Investor Notice: Verify final issue price bands, allotment dates, and RHP risk factors directly on NSE, BSE, and SEBI portals prior to ASBA/UPI bidding.",
     "sebiDisclaimerText": "Financial data sourced from SEBI Offer Documents (RHP/DRHP) and Indian Stock Exchanges (NSE / BSE). This platform is an analytical research tool and does not offer guaranteed investment advice.",
     "gmpDisclaimerText": "Grey Market Premium (GMP), Kostak, and Subject-to-Sauda rates are strictly unofficial, unregulated market indicators and do not guarantee exchange listing performance."
-  }
+  },
+  "telemetry_events": [
+    {
+      "id": "TEL-1797053554110-680658",
+      "timestampIso": "2026-12-12T05:32:34.110Z",
+      "timestampIst": "12 Dec 2026, 11:02:34 am IST",
+      "eventType": "paywall_cta_click",
+      "eventName": "paywall_cta_click",
+      "ipoSlug": "smoke-test-ipo",
+      "ipoName": "Smoke Test IPO",
+      "tierSelected": "single_ipo_149"
+    },
+    {
+      "id": "TEL-1797052336890-9dee0f",
+      "timestampIso": "2026-12-12T05:12:16.890Z",
+      "timestampIst": "12 Dec 2026, 10:42:16 am IST",
+      "eventType": "search_and_filter",
+      "query": "test-check",
+      "resultCount": 1
+    }
+  ]
 }

@@ -11,24 +11,29 @@ import { AdminProvider, useAdmin } from './context/AdminContext';
 import { AdminAuthModal } from './components/admin/AdminAuthModal';
 import {
   Building2,
-  Layers,
   BarChart3,
   TrendingUp,
   Users,
-  ShieldAlert,
-  Bell,
   Sparkles,
   Award,
   AlertTriangle,
+  FileText,
+  FileSpreadsheet,
+  Download,
+  Lock,
+  Database,
 } from 'lucide-react';
 
 import { PriceAlertToastStack } from './components/PriceAlertToastStack';
 import { PriceAlertProvider, usePriceAlerts } from './context/PriceAlertContext';
 import { autoResolveAllIPOs, evaluateIPOLifecycle } from './services/ipoLifecycleEngine';
 import { applyPageSEO } from './services/seoManager';
-import { formatIndianCurrency, getIPOSlug } from './services/financialMathEngine';
+import { formatIndianCurrency, getIPOSlug, getValuationMultipleSummary } from './services/financialMathEngine';
 import { LegalComplianceModal, LegalTabKey } from './components/LegalComplianceModal';
 import { ScoreMethodologyPopover } from './components/ScoreMethodologyPopover';
+import { SentimentIndexPopover } from './components/SentimentIndexPopover';
+import { trackDownloadAsset, trackEvent, trackModelInteraction } from './services/telemetryTracker';
+import { isSafeHttpUrl } from './types/admin';
 
 export interface LiveCellDelta {
   gmpDir?: 'up' | 'down';
@@ -42,13 +47,13 @@ export interface LiveCellDelta {
 const OverviewTab = lazy(() => import('./components/tabs/OverviewTab').then((m) => ({ default: m.OverviewTab })));
 const ReviewsTab = lazy(() => import('./components/tabs/ReviewsTab').then((m) => ({ default: m.ReviewsTab })));
 const FinancialsTab = lazy(() => import('./components/tabs/FinancialsTab').then((m) => ({ default: m.FinancialsTab })));
-const RatiosDuPontTab = lazy(() => import('./components/tabs/RatiosDuPontTab').then((m) => ({ default: m.RatiosDuPontTab })));
-const ValuationDCFTab = lazy(() => import('./components/tabs/ValuationDCFTab').then((m) => ({ default: m.ValuationDCFTab })));
+const ValuationDuPontTab = lazy(() =>
+  import('./components/tabs/ValuationDuPontTab').then((m) => ({ default: m.ValuationDuPontTab }))
+);
 const SubscriptionTab = lazy(() => import('./components/tabs/SubscriptionTab').then((m) => ({ default: m.SubscriptionTab })));
-const GmpTrackerTab = lazy(() => import('./components/tabs/GmpTrackerTab').then((m) => ({ default: m.GmpTrackerTab })));
-const RhpRisksTab = lazy(() => import('./components/tabs/RhpRisksTab').then((m) => ({ default: m.RhpRisksTab })));
-const AnnouncementsTab = lazy(() => import('./components/tabs/AnnouncementsTab').then((m) => ({ default: m.AnnouncementsTab })));
-const AIAssistantTab = lazy(() => import('./components/tabs/AIAssistantTab').then((m) => ({ default: m.AIAssistantTab })));
+const MarketSignalsHubTab = lazy(() =>
+  import('./components/tabs/MarketSignalsHubTab').then((m) => ({ default: m.MarketSignalsHubTab }))
+);
 const AllotmentCheckerModal = lazy(() =>
   import('./components/AllotmentCheckerModal').then((m) => ({ default: m.AllotmentCheckerModal }))
 );
@@ -62,7 +67,7 @@ const AdminConsole = lazy(() =>
 function AppContent() {
   const { isDark } = useTheme();
   const { evaluateAgainstIPOs, isModalOpen: isPriceAlertModalOpen } = usePriceAlerts();
-  const { isAdminView, isAuthenticated, complianceConfig } = useAdmin();
+  const { isAdminView, isAuthenticated, complianceConfig, openAdminConsole, session } = useAdmin();
   const initialResolved = autoResolveAllIPOs(ALL_IPOS).ipos;
   const [allIPOs, setAllIPOs] = useState<IPORecord[]>(initialResolved);
   const allIPOsRef = useRef<IPORecord[]>(initialResolved);
@@ -84,14 +89,122 @@ function AppContent() {
     | 'OVERVIEW'
     | 'REVIEWS'
     | 'FINANCIALS'
-    | 'RATIOS_DUPONT'
-    | 'VALUATION_DCF'
+    | 'VALUATION_DUPONT'
     | 'SUBSCRIPTION'
-    | 'GMP_TRACKER'
-    | 'RHP_RISKS'
-    | 'ANNOUNCEMENTS'
-    | 'AI_ASSISTANT'
+    | 'SIGNALS_RISKS_AI'
   >('OVERVIEW');
+
+  // Track dwell-time telemetry whenever user switches analytical tabs or leaves an IPO
+  const tabStartRef = useRef<{ tab: string; ipoSlug: string; ipoName: string; startedAt: number } | null>(null);
+  React.useEffect(() => {
+    const now = Date.now();
+    const prev = tabStartRef.current;
+    const mapTelemetryModel = (tabKey: string) => {
+      if (tabKey === 'VALUATION_DUPONT') return 'VALUATION_DCF';
+      if (tabKey === 'SIGNALS_RISKS_AI') return 'GMP_TRACKER';
+      return tabKey;
+    };
+    if (prev) {
+      const durationSec = Math.max(1, Math.round((now - prev.startedAt) / 1000));
+      trackModelInteraction({
+        modelType: mapTelemetryModel(prev.tab),
+        ipoSlug: prev.ipoSlug,
+        ipoName: prev.ipoName,
+        action: 'tab_dwell',
+        durationSec,
+      });
+    }
+    if (selectedIPO) {
+      const slug = getIPOSlug(selectedIPO);
+      tabStartRef.current = {
+        tab: activeTab,
+        ipoSlug: slug,
+        ipoName: selectedIPO.company.name,
+        startedAt: now,
+      };
+      trackModelInteraction({
+        modelType: mapTelemetryModel(activeTab),
+        ipoSlug: slug,
+        ipoName: selectedIPO.company.name,
+        action: 'tab_open',
+        durationSec: 0,
+      });
+    } else {
+      tabStartRef.current = null;
+    }
+  }, [selectedIPO?.company.cin, activeTab]);
+
+  // Discrete Ctrl+Shift+A / Cmd+Shift+A shortcut for authorized operators to open Admin Console
+  React.useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        openAdminConsole();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [openAdminConsole]);
+
+  const handleDownloadAnchorListCsv = (ipo: IPORecord) => {
+    const anchors = ipo.anchorInvestors || [];
+    const header = ['Investor Name', 'Category', 'Allotted Amount (INR Cr)', '% of Anchor Book', '30-Day Lock-in', '90-Day Lock-in'];
+    const rows = anchors.map((a) => [
+      `"${String(a.name || '').replace(/"/g, '""')}"`,
+      `"${String(a.category || '').replace(/"/g, '""')}"`,
+      String(a.allocationAmountCr ?? 0),
+      String(a.percentOfAnchorBook ?? 0),
+      `"${String(a.lockIn30DayDate || '30 Days Post-Allotment').replace(/"/g, '""')}"`,
+      `"${String(a.lockIn90DayDate || '90 Days Post-Allotment').replace(/"/g, '""')}"`,
+    ]);
+    const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${ipo.company.name.replace(/\s+/g, '_')}_Anchor_Book.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    trackDownloadAsset({
+      ipoSlug: getIPOSlug(ipo),
+      ipoName: ipo.company.name,
+      ipoCin: ipo.company.cin,
+      assetType: 'ANCHOR_LIST',
+    });
+  };
+
+  const handleQuickExcelDownload = async (ipo: IPORecord) => {
+    const slug = getIPOSlug(ipo);
+    trackEvent({
+      event_name: 'paywall_cta_click',
+      ipo_slug: slug,
+      ipo_name: ipo.company.name,
+      ipo_cin: ipo.company.cin,
+      tier_selected: 'excel_model_download',
+    });
+    try {
+      const { generateExcelWorkbook } = await import('./services/excelExport');
+      const blob = await generateExcelWorkbook(ipo);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${ipo.company.name.replace(/\s+/g, '_')}_Financial_Model.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      trackDownloadAsset({
+        ipoSlug: slug,
+        ipoName: ipo.company.name,
+        ipoCin: ipo.company.cin,
+        assetType: 'EXCEL_MODEL',
+      });
+    } catch (err) {
+      console.error('Quick Excel download failed:', err);
+    }
+  };
 
   const applyRemoteRegistry = useCallback((remoteIpos: IPORecord[], syncedAt?: string) => {
     if (!Array.isArray(remoteIpos) || remoteIpos.length === 0) return;
@@ -442,13 +555,9 @@ function AppContent() {
     { key: 'OVERVIEW', label: 'Company Overview & Objects', icon: Building2 },
     { key: 'REVIEWS', label: 'Expert Reviews & Blogs', icon: Award },
     { key: 'FINANCIALS', label: '3-Year Financials (Ind AS)', icon: BarChart3 },
-    { key: 'RATIOS_DUPONT', label: 'DuPont Analysis & Red Flags', icon: Layers },
-    { key: 'VALUATION_DCF', label: 'Peer Multiples & DCF Model', icon: TrendingUp },
+    { key: 'VALUATION_DUPONT', label: 'Valuation & DuPont', icon: TrendingUp },
     { key: 'SUBSCRIPTION', label: 'Institutional Demand & Anchors', icon: Users },
-    { key: 'GMP_TRACKER', label: 'Unofficial GMP Tracker', icon: TrendingUp },
-    { key: 'RHP_RISKS', label: 'RHP Risk Factors', icon: ShieldAlert },
-    { key: 'ANNOUNCEMENTS', label: 'Regulatory Filings & News', icon: Bell },
-    { key: 'AI_ASSISTANT', label: 'AI Equity Research Desk', icon: Sparkles },
+    { key: 'SIGNALS_RISKS_AI', label: 'GMP, Risks, News & AI', icon: Sparkles },
   ];
 
   // Institutional Admin Operations Console (/admin) wired directly to shared live store
@@ -580,16 +689,26 @@ function AppContent() {
                   >
                     {selectedIPO.issue.status}
                   </span>
+                  {selectedIPO.company.ticker && (
+                    <span className={`text-xs px-2 py-0.5 rounded font-mono font-bold border ${
+                      isDark ? 'bg-slate-800 text-sky-300 border-slate-700' : 'bg-slate-100 text-slate-800 border-slate-300'
+                    }`}>
+                      {selectedIPO.company.ticker}
+                    </span>
+                  )}
                   <span className={`text-xs px-2 py-0.5 rounded font-mono border ${
                     isDark ? 'bg-slate-800 text-slate-300 border-slate-700' : 'bg-slate-100 text-slate-700 border-slate-200'
                   }`}>
-                    {selectedIPO.issue.exchange}
+                    {selectedIPO.issue.boardType === 'SME' || /sme|emerge/i.test(selectedIPO.issue.exchange)
+                      ? 'SME'
+                      : 'Mainboard'}{' '}
+                    · {selectedIPO.issue.exchange}
                   </span>
                 </div>
                 <p className={`text-xs mt-1 font-mono ${
                   isDark ? 'text-slate-400' : 'text-slate-500'
                 }`}>
-                  CIN: {selectedIPO.company.cin} | Sector: {selectedIPO.company.industry}
+                  CIN: {selectedIPO.company.cin} · Sector: {selectedIPO.company.industry}
                 </p>
               </div>
 
@@ -691,7 +810,49 @@ function AppContent() {
                   </div>
                 )}
 
-                <div className={`pl-4 sm:pl-6 border-l hidden sm:block ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                <div className={`pl-4 sm:pl-6 border-l ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                  <span className={`text-[10px] uppercase tracking-wider font-semibold block ${
+                    isDark ? 'text-slate-400' : 'text-slate-500'
+                  }`}>
+                    Valuation (P/E)
+                  </span>
+                  {(() => {
+                    const val = getValuationMultipleSummary(selectedIPO);
+                    return (
+                      <>
+                        <span className={`text-sm font-bold font-mono tabular-nums ${isDark ? 'text-white' : 'text-slate-900'}`}>
+                          {val.valuationMultipleLabel}
+                        </span>
+                        <span
+                          className={`text-[10px] font-mono block ${
+                            val.peerSpreadPct !== null && val.peerSpreadPct <= -5
+                              ? 'text-emerald-500'
+                              : val.peerSpreadPct !== null && val.peerSpreadPct >= 15
+                              ? 'text-rose-500'
+                              : isDark
+                              ? 'text-slate-400'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {val.peerSpreadLabel}
+                        </span>
+                      </>
+                    );
+                  })()}
+                </div>
+
+                <div className={`pl-4 sm:pl-6 border-l ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
+                  <span className={`text-[10px] uppercase tracking-wider font-semibold block mb-0.5 ${
+                    isDark ? 'text-slate-400' : 'text-slate-500'
+                  }`}>
+                    Sentiment Index
+                  </span>
+                  <div className="flex justify-end">
+                    <SentimentIndexPopover ipo={selectedIPO} isDark={isDark} />
+                  </div>
+                </div>
+
+                <div className={`pl-4 sm:pl-6 border-l hidden xl:block ${isDark ? 'border-slate-800' : 'border-slate-200'}`}>
                   <div className="flex items-center justify-end gap-1">
                     <span className={`text-[10px] uppercase tracking-wider font-semibold ${
                       isDark ? 'text-slate-400' : 'text-slate-500'
@@ -704,9 +865,94 @@ function AppContent() {
                     {selectedIPO.scorecard.totalScore}/100
                   </span>
                   <span className={`text-[10px] font-mono block ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-                    Quantitative Score (Historical Only)
+                    Historical Ind AS Only
                   </span>
                 </div>
+              </div>
+            </div>
+
+            {/* Institutional Source Attribution & Tracked Primary Filing Downloads Strip */}
+            <div
+              className={`max-w-7xl mx-auto mt-3 pt-2.5 border-t flex flex-col md:flex-row md:items-center justify-between gap-2 text-[11px] font-mono ${
+                isDark ? 'border-[#2C374C] text-slate-400' : 'border-[#EFE4DF] text-slate-500'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                <span className="inline-flex items-center gap-1 font-semibold">
+                  <Database className="h-3 w-3 text-emerald-500 shrink-0" />
+                  <span>Data Source: SEBI RHP &amp; NSE/BSE Live Feed</span>
+                </span>
+                <span className="opacity-40">·</span>
+                <span>GMP: Market Aggregator (Indicative)</span>
+                {lastLiveSyncAt && (
+                  <>
+                    <span className="opacity-40">·</span>
+                    <span>
+                      Last Updated:{' '}
+                      {new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
+                        timeZone: 'Asia/Kolkata',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false,
+                      })}{' '}
+                      IST
+                    </span>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedIPO.issue.rhpUrl && isSafeHttpUrl(selectedIPO.issue.rhpUrl) && (
+                  <a
+                    href={selectedIPO.issue.rhpUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() =>
+                      trackDownloadAsset({
+                        ipoSlug: getIPOSlug(selectedIPO),
+                        ipoName: selectedIPO.company.name,
+                        ipoCin: selectedIPO.company.cin,
+                        assetType: selectedIPO.provenanceTag === 'DRHP_FILED' ? 'DRHP' : 'RHP',
+                      })
+                    }
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold transition ${
+                      isDark
+                        ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-blue-500 hover:text-blue-300'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-blue-400 hover:text-blue-700'
+                    }`}
+                  >
+                    <FileText className="h-3 w-3 text-blue-500" />
+                    <span>{selectedIPO.provenanceTag === 'DRHP_FILED' ? 'DRHP PDF' : 'RHP PDF'}</span>
+                  </a>
+                )}
+
+                {(selectedIPO.anchorInvestors?.length || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadAnchorListCsv(selectedIPO)}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold transition cursor-pointer ${
+                      isDark
+                        ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-amber-500 hover:text-amber-300'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-amber-400 hover:text-amber-800'
+                    }`}
+                  >
+                    <Download className="h-3 w-3 text-amber-500" />
+                    <span>Anchor CSV ({selectedIPO.anchorInvestors.length})</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleQuickExcelDownload(selectedIPO)}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold transition cursor-pointer ${
+                    isDark
+                      ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300 hover:bg-emerald-900/60'
+                      : 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                  }`}
+                >
+                  <FileSpreadsheet className="h-3 w-3 text-emerald-500" />
+                  <span>Excel Model (.xlsx)</span>
+                </button>
               </div>
             </div>
           </div>
@@ -760,6 +1006,8 @@ function AppContent() {
                   ipo={selectedIPO}
                   scalar={scalar}
                   unitLabel={unitLabel}
+                  currencyUnit={currencyUnit}
+                  setCurrencyUnit={setCurrencyUnit}
                   onQuoteUpdate={handleQuoteUpdate}
                 />
               )}
@@ -770,12 +1018,8 @@ function AppContent() {
                 <FinancialsTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
               )}
 
-              {activeTab === 'RATIOS_DUPONT' && (
-                <RatiosDuPontTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
-              )}
-
-              {activeTab === 'VALUATION_DCF' && (
-                <ValuationDCFTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
+              {activeTab === 'VALUATION_DUPONT' && (
+                <ValuationDuPontTab ipo={selectedIPO} scalar={scalar} unitLabel={unitLabel} />
               )}
 
               {activeTab === 'SUBSCRIPTION' && (
@@ -789,8 +1033,8 @@ function AppContent() {
                 />
               )}
 
-              {activeTab === 'GMP_TRACKER' && (
-                <GmpTrackerTab
+              {activeTab === 'SIGNALS_RISKS_AI' && (
+                <MarketSignalsHubTab
                   ipo={selectedIPO}
                   allIPOs={publicIPOs}
                   onSelectIPO={setSelectedIPO}
@@ -803,12 +1047,6 @@ function AppContent() {
                   onRefreshLive={() => fetchLiveRegistry(true)}
                 />
               )}
-
-              {activeTab === 'RHP_RISKS' && <RhpRisksTab ipo={selectedIPO} />}
-
-              {activeTab === 'ANNOUNCEMENTS' && <AnnouncementsTab ipo={selectedIPO} />}
-
-              {activeTab === 'AI_ASSISTANT' && <AIAssistantTab ipo={selectedIPO} />}
             </Suspense>
           </main>
         </div>
@@ -887,6 +1125,26 @@ function AppContent() {
             </button>
             <span className="hidden sm:inline">•</span>
             <span className="hidden sm:inline">INR ({currencyUnit === 'CR' ? '₹ Crores' : '₹ Lakhs'})</span>
+            <span>•</span>
+            <button
+              type="button"
+              onClick={openAdminConsole}
+              className={`inline-flex items-center gap-1 underline decoration-dotted transition cursor-pointer ${
+                isAuthenticated
+                  ? 'text-emerald-500 font-semibold'
+                  : isDark
+                  ? 'text-slate-400 hover:text-slate-200'
+                  : 'text-slate-500 hover:text-slate-900'
+              }`}
+              title={
+                isAuthenticated
+                  ? `Open Admin Operations Console (${session?.operatorName}) · Shortcut: Ctrl+Shift+A`
+                  : 'Restricted Admin Operations & Telemetry Console (/admin · Ctrl+Shift+A)'
+              }
+            >
+              <Lock className="h-3 w-3" />
+              <span>{isAuthenticated ? 'Admin Console (Active)' : 'Admin Operations'}</span>
+            </button>
           </div>
         </div>
       </footer>

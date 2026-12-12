@@ -2,6 +2,9 @@ import React from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
 import { ShieldAlert, FileText, CheckCircle2, AlertTriangle, ExternalLink, ShieldCheck } from 'lucide-react';
+import { getIPOSlug } from '../../services/financialMathEngine';
+import { trackDownloadAsset } from '../../services/telemetryTracker';
+import { isSafeHttpUrl } from '../../types/admin';
 
 interface RhpRisksTabProps {
   ipo: IPORecord;
@@ -28,20 +31,30 @@ export const RhpRisksTab: React.FC<RhpRisksTabProps> = ({ ipo }) => {
               Source: Red Herring Prospectus Section II - Risk Factors (Audited & Disclosed to SEBI)
             </p>
           </div>
-          <a
-            href={issue.rhpUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition ${
-              isDark
-                ? 'text-blue-400 hover:text-blue-300 bg-blue-950/40 border-blue-800'
-                : 'text-blue-600 hover:text-blue-700 bg-blue-50 border-blue-200 font-medium'
-            }`}
-          >
-            <FileText className="h-3.5 w-3.5" />
-            <span>Open Original SEBI RHP</span>
-            <ExternalLink className="h-3 w-3" />
-          </a>
+          {issue.rhpUrl && isSafeHttpUrl(issue.rhpUrl) && (
+            <a
+              href={issue.rhpUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() =>
+                trackDownloadAsset({
+                  ipoSlug: getIPOSlug(ipo),
+                  ipoName: company.name,
+                  ipoCin: company.cin,
+                  assetType: ipo.provenanceTag === 'DRHP_FILED' ? 'DRHP' : 'RHP',
+                })
+              }
+              className={`flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border transition ${
+                isDark
+                  ? 'text-blue-400 hover:text-blue-300 bg-blue-950/40 border-blue-800'
+                  : 'text-blue-600 hover:text-blue-700 bg-blue-50 border-blue-200 font-medium'
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              <span>Open Original SEBI {ipo.provenanceTag === 'DRHP_FILED' ? 'DRHP' : 'RHP'}</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          )}
         </div>
 
         <div className="space-y-3">

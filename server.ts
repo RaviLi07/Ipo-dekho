@@ -24,6 +24,9 @@ import {
   validateIPOBeforePublish,
 } from './src/services/financialMathEngine.ts';
 import {
+  appendTelemetryEvent,
+  clearTelemetrySearchGap,
+  computeAdminAnalyticsSummary,
   deletePersistedAlert,
   evaluatePersistedAlertsAgainstRegistry,
   listPersistedAlerts,
@@ -34,6 +37,7 @@ import {
   persistIPOOverride,
   upsertPersistedAlert,
 } from './server/persistenceStore.ts';
+import { TelemetryEventRecord } from './src/types/telemetry.ts';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -83,6 +87,7 @@ const searchRateLimiter = createRateLimiter(60_000, 60, 'search');
 const aiDossierRateLimiter = createRateLimiter(60_000, 15, 'ai-dossier');
 const excelDownloadRateLimiter = createRateLimiter(60_000, 20, 'xlsx-export');
 const alertsRateLimiter = createRateLimiter(60_000, 40, 'user-alerts');
+const telemetryRateLimiter = createRateLimiter(60_000, 120, 'telemetry');
 
 // Initialize Google GenAI client for server-side execution
 const apiKey = process.env.GEMINI_API_KEY;
@@ -1037,6 +1042,98 @@ app.post('/api/v1/admin/ipos/import', (req: Request, res: Response) => {
     data: runtimeIpos,
     auditEntry,
   });
+});
+
+// ---------------- EVENT-BASED TELEMETRY & ADMIN ANALYTICS API (STAGE 1.3) ----------------
+const TelemetryEventSchema = z.object({
+  eventType: z.enum(['download_asset', 'model_interaction', 'search_and_filter', 'paywall_cta_click']),
+  eventName: z.string().trim().max(64).optional(),
+  ipoSlug: z.string().trim().max(120).optional(),
+  ipoName: z.string().trim().max(140).optional(),
+  ipoCin: z.string().trim().max(40).optional(),
+  assetType: z.enum(['RHP', 'DRHP', 'ANCHOR_LIST', 'EXCEL_MODEL']).optional(),
+  tierSelected: z.enum(['single_ipo_149', 'annual_pro_2999', 'excel_model_download']).optional(),
+  modelType: z.string().trim().max(64).optional(),
+  action: z.string().trim().max(80).optional(),
+  durationSec: z.number().min(0).max(3600).optional(),
+  query: z.string().trim().max(120).optional(),
+  resultCount: z.number().int().min(0).max(10000).optional(),
+  activeFilters: z.record(z.string().max(32), z.string().max(64)).optional(),
+});
+
+app.post('/api/v1/telemetry/events', telemetryRateLimiter, (req: Request, res: Response) => {
+  const parsed = TelemetryEventSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      success: false,
+      error: parsed.error.issues[0]?.message || 'Invalid telemetry event payload.',
+    });
+  }
+  const data = parsed.data;
+  // Cap activeFilters object size to prevent payload bloat
+  let sanitizedFilters: Record<string, string> | undefined;
+  if (data.activeFilters) {
+    const entries = Object.entries(data.activeFilters).slice(0, 10);
+    sanitizedFilters = Object.fromEntries(entries);
+  }
+  const record: TelemetryEventRecord = {
+    id: `TEL-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestampIso: new Date().toISOString(),
+    timestampIst: formatCurrentISTTimestamp(),
+    eventType: data.eventType,
+    eventName: data.eventName || data.eventType,
+    ipoSlug: data.ipoSlug,
+    ipoName: data.ipoName,
+    ipoCin: data.ipoCin,
+    assetType: data.assetType,
+    tierSelected: data.tierSelected,
+    modelType: data.modelType,
+    action: data.action,
+    durationSec: typeof data.durationSec === 'number' ? Math.round(data.durationSec) : undefined,
+    query: data.query,
+    resultCount: data.resultCount,
+    activeFilters: sanitizedFilters,
+  };
+  appendTelemetryEvent(record);
+  return res.status(202).json({ success: true, id: record.id });
+});
+
+app.get('/api/v1/admin/analytics', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN', 'RESEARCH_ANALYST', 'GMP_DATA_OPERATOR']);
+  if (!session) return;
+  const rawRange = String(req.query.range || '7d').toLowerCase();
+  const range: '24h' | '7d' | '30d' | 'all' =
+    rawRange === '24h' || rawRange === '7d' || rawRange === '30d' || rawRange === 'all'
+      ? rawRange
+      : '7d';
+  const summary = computeAdminAnalyticsSummary(range);
+  return res.json({ success: true, data: summary });
+});
+
+app.delete('/api/v1/admin/analytics/search-gap', (req: Request, res: Response) => {
+  const session = requireAdminRoles(req, res, ['SUPER_ADMIN', 'RESEARCH_ANALYST']);
+  if (!session) return;
+  const query = typeof req.body?.query === 'string' ? req.body.query.trim().slice(0, 120) : '';
+  if (!query) {
+    return res.status(400).json({ success: false, error: 'Provide a search gap query to resolve.' });
+  }
+  const removed = clearTelemetrySearchGap(query);
+  const nowIst = formatCurrentISTTimestamp();
+  const auditEntry: AuditLogEntry = {
+    id: `AUD-${Date.now()}-SGAP`,
+    timestampIst: nowIst,
+    timestampIso: new Date().toISOString(),
+    updatedBy: session.operatorName,
+    role: session.role,
+    ipoCin: 'ANALYTICS',
+    ipoName: 'Search Gap Resolution',
+    fieldChanged: 'search_gap_cleared',
+    oldValue: query,
+    newValue: `Cleared ${removed} zero-result query logs`,
+    tabSource: 'Tab 6: Analytics & Telemetry',
+  };
+  appendAuditEntries([auditEntry]);
+  return res.json({ success: true, removed, auditEntry });
 });
 
 // ---------------- PERSISTENT USER ALERTS API (Primary & Secondary Triggers) ----------------

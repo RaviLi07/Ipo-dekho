@@ -1,6 +1,5 @@
-import React, { useState, useRef, useCallback } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { IPORecord } from '../types/ipo';
-import { IPOSearchBar } from './IPOSearchBar';
 import { useTheme } from '../context/ThemeContext';
 import { usePriceAlerts } from '../context/PriceAlertContext';
 import { INDIAN_STOCK_MASTER_DIRECTORY, StockMasterItem } from '../data/indianStockMasterIndex';
@@ -9,7 +8,6 @@ import {
   Building2,
   Layers,
   Award,
-  Sparkles,
   ChevronRight,
   Search,
   Globe2,
@@ -18,13 +16,17 @@ import {
   Bell,
   BellRing,
   RefreshCw,
+  Database,
 } from 'lucide-react';
 import { getCurrentISTClock, getLiveCountdownLabel } from '../services/ipoLifecycleEngine';
 import {
   formatBrlmDisplay,
   formatGmpContextLabel,
   formatIndianCurrency,
+  getValuationMultipleSummary,
 } from '../services/financialMathEngine';
+import { SentimentIndexPopover } from './SentimentIndexPopover';
+import { trackSearchAndFilter } from '../services/telemetryTracker';
 import type { LiveCellDelta } from '../App';
 
 interface HomePageProps {
@@ -87,24 +89,9 @@ export const HomePage: React.FC<HomePageProps> = ({
 }) => {
   const { isDark } = useTheme();
   const { openAlertModal, getAlertsForCin } = usePriceAlerts();
-  const heroRef = useRef<HTMLDivElement>(null);
-  const rafRef = useRef<number | null>(null);
   const nowDate = nowTick ? new Date(nowTick) : new Date();
   const istClock = getCurrentISTClock(nowDate);
-
-  // Zero-rerender GPU cursor spotlight on hero banner
-  const handleHeroMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const el = heroRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    if (rafRef.current) cancelAnimationFrame(rafRef.current);
-    rafRef.current = requestAnimationFrame(() => {
-      el.style.setProperty('--spot-x', `${x}px`);
-      el.style.setProperty('--spot-y', `${y}px`);
-    });
-  }, []);
+  const lastBoardSearchLogRef = useRef<string>('');
 
   // Primary View Switcher: Live IPO Board (ipopremium.in layout), Screener Directory, or IPO Dossier Cards
   const [activeMainSection, setActiveMainSection] = useState<'IPO_BOARD' | 'ALL_SCREENER' | 'IPO_DOSSIERS'>(
@@ -304,199 +291,195 @@ export const HomePage: React.FC<HomePageProps> = ({
   const openCount = ipos.filter((i) => i.issue.status === 'OPEN').length;
   const upcomingCount = ipos.filter((i) => i.issue.status === 'UPCOMING').length;
   const closedOrListedCount = ipos.filter((i) => i.issue.status === 'CLOSED' || i.issue.status === 'LISTED').length;
+  const totalCapitalMobilisedCr = ipos.reduce((sum, i) => sum + (Number(i.issue.totalIssueSizeCr) || 0), 0);
 
-  // Dynamic Hero Highlights derived directly from automated IST-resolved IPO lifecycle states
-  const shortHeroName = (name: string) =>
-    name.replace(/\s+(Limited|Ltd\.?|Private|Pvt\.?)$/i, '').trim();
-  const dynamicOpenNames = ipos.filter((i) => i.issue.status === 'OPEN').map((i) => shortHeroName(i.company.name));
-  const dynamicUpcomingNames = ipos.filter((i) => i.issue.status === 'UPCOMING').map((i) => shortHeroName(i.company.name));
-  const dynamicClosedNames = ipos.filter((i) => i.issue.status === 'CLOSED').map((i) => shortHeroName(i.company.name));
-  const dynamicRecentListedNames = [...ipos]
-    .filter((i) => i.issue.status === 'LISTED')
-    .sort((a, b) => (b.issue.listingDate || '').localeCompare(a.issue.listingDate || ''))
-    .slice(0, 8)
-    .map((i) => shortHeroName(i.company.name));
+  // Debounced telemetry for watchboard table search (captures zero-result queries too)
+  useEffect(() => {
+    const q = boardSearch.trim();
+    if (q.length < 2) return;
+    const timer = window.setTimeout(() => {
+      const sig = `${q.toLowerCase()}::${filteredBoardIPOs.length}::${boardStatusFilter}::${boardTypeFilter}`;
+      if (lastBoardSearchLogRef.current === sig) return;
+      lastBoardSearchLogRef.current = sig;
+      trackSearchAndFilter({
+        query: q,
+        resultCount: filteredBoardIPOs.length,
+        activeFilters: {
+          surface: 'ipo_board',
+          status: boardStatusFilter,
+          board: boardTypeFilter,
+        },
+      });
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [boardSearch, filteredBoardIPOs.length, boardStatusFilter, boardTypeFilter]);
+
+  const handleStatusFilterChange = (nextStatus: 'ALL' | 'OPEN' | 'UPCOMING' | 'CLOSED') => {
+    setBoardStatusFilter(nextStatus);
+    trackSearchAndFilter({
+      query: boardSearch.trim(),
+      resultCount: filteredBoardIPOs.length,
+      activeFilters: { surface: 'ipo_board', status: nextStatus, board: boardTypeFilter },
+    });
+  };
+
+  const handleBoardTypeFilterChange = (nextBoard: 'ALL' | 'MAINBOARD' | 'SME') => {
+    setBoardTypeFilter(nextBoard);
+    trackSearchAndFilter({
+      query: boardSearch.trim(),
+      resultCount: filteredBoardIPOs.length,
+      activeFilters: { surface: 'ipo_board', status: boardStatusFilter, board: nextBoard },
+    });
+  };
+
+  const formattedLastSyncedTime = lastLiveSyncAt
+    ? new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      })
+    : istClock.formattedTime.replace(/\s*(AM|PM)$/i, '');
 
   return (
-    <div className="space-y-6 pb-12">
-      {/* Dynamic Hero Banner with GPU Aurora Orbs, Energy Beam & Zero-Rerender Pointer Spotlight */}
+    <div className="space-y-4 pb-10">
+      {/* Compact Institutional Terminal Header & Quick-Filter KPI Bar (Above-the-Fold Discipline) */}
       <div
-        ref={heroRef}
-        onMouseMove={handleHeroMouseMove}
-        className={`hero-spotlight relative rounded-2xl border p-6 sm:p-8 transition ${
+        className={`rounded-xl border p-3.5 sm:p-4 transition ${
           isDark
-            ? 'bg-gradient-to-br from-[#161E2F] via-[#242F49] to-[#541A2E] border-[#384358] shadow-2xl shadow-black/50'
-            : 'bg-gradient-to-br from-white via-[#FFF5F0] to-[#FFE1D4]/85 border-[#E9D7CF] shadow-md shadow-[#541A2E]/8'
+            ? 'bg-[#131B2B] border-[#2C374C]'
+            : 'bg-white border-[#E4D8D2] shadow-2xs'
         }`}
       >
-        {/* Clipped backdrop layer for aurora blobs, spotlight & top energy beam so dropdowns never clip */}
-        <div
-          aria-hidden="true"
-          className="energy-beam pointer-events-none absolute inset-0 overflow-hidden rounded-2xl"
-        >
-          <div
-            className={`aurora-orb-a absolute -top-24 -right-16 h-80 w-80 rounded-full blur-3xl ${
-              isDark ? 'bg-[#B51A2B]/55' : 'bg-[#FFA586]/55'
-            }`}
-          />
-          <div
-            className={`aurora-orb-b absolute -bottom-24 right-1/4 h-72 w-72 rounded-full blur-3xl ${
-              isDark ? 'bg-[#FFA586]/32' : 'bg-[#B51A2B]/18'
-            }`}
-          />
-          <div className="hero-spotlight-glow" />
-        </div>
-
-        <div className="relative z-10 space-y-5">
-          <div className="max-w-4xl space-y-4">
-            <div
-              className={`inline-flex items-center gap-2 text-xs font-mono font-semibold tracking-wide ${
-                isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'
-              }`}
-            >
-              <Sparkles className={`h-3.5 w-3.5 ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`} />
-              <span>Indian Stock Market Equity &amp; IPO Research Terminal</span>
-            </div>
-
-            <h1
-              className={`font-display text-2xl sm:text-4xl font-extrabold tracking-tight leading-[1.15] ${
-                isDark ? 'text-white' : 'text-[#161E2F]'
-              }`}
-            >
-              Live NSE/BSE IPO Tracker, GMP Watchboard{' '}
-              <span className={isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}>
-                &amp; Institutional RHP Models
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1
+                className={`font-display text-lg sm:text-xl font-extrabold tracking-tight ${
+                  isDark ? 'text-white' : 'text-[#161E2F]'
+                }`}
+              >
+                Indian Primary Market IPO Terminal
+              </h1>
+              <span
+                className={`text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded border ${
+                  isDark
+                    ? 'bg-slate-900 border-slate-700 text-slate-300'
+                    : 'bg-slate-50 border-slate-200 text-slate-600'
+                }`}
+              >
+                NSE · BSE · SEBI RHP
               </span>
-            </h1>
-
-            <p
-              className={`text-sm sm:text-[15px] leading-relaxed font-sans max-w-3xl ${
-                isDark ? 'text-slate-200/95' : 'text-[#384358]'
+            </div>
+            <div
+              className={`mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono ${
+                isDark ? 'text-slate-400' : 'text-slate-500'
               }`}
             >
-              Track{' '}
-              {dynamicOpenNames.length > 0 && (
-                <>
-                  live open issues (
-                  <strong className={isDark ? 'text-[#FFA586] font-semibold' : 'text-[#B51A2B] font-semibold'}>
-                    {dynamicOpenNames.join(', ')}
-                  </strong>
-                  ),{' '}
-                </>
-              )}
-              {dynamicUpcomingNames.length > 0 && (
-                <>
-                  upcoming issues (
-                  <strong className={isDark ? 'text-white font-semibold' : 'text-[#541A2E] font-semibold'}>
-                    {dynamicUpcomingNames.join(', ')}
-                  </strong>
-                  ),{' '}
-                </>
-              )}
-              {dynamicClosedNames.length > 0 && (
-                <>
-                  awaiting allotment &amp; listing (
-                  <strong className={isDark ? 'text-[#FFA586]/90 font-semibold' : 'text-[#541A2E] font-semibold'}>
-                    {dynamicClosedNames.join(', ')}
-                  </strong>
-                  ),{' '}
-                </>
-              )}
-              recent listings (
-              <strong className={isDark ? 'text-white font-semibold' : 'text-[#161E2F] font-semibold'}>
-                {dynamicRecentListedNames.join(', ')}
-              </strong>
-              ), and benchmark NSE/BSE equities with 3-year Ind AS statements, DuPont ROE, and downloadable Excel models.
-            </p>
+              <span className="inline-flex items-center gap-1">
+                <Database className="h-3 w-3 text-emerald-500 shrink-0" />
+                <span>Source: Exchange Feed &amp; SEBI RHP Filings</span>
+              </span>
+              <span className="opacity-40">|</span>
+              <span>Source: Market GMP Aggregator (Indicative)</span>
+              <span className="opacity-40">|</span>
+              <span>Last Updated: {formattedLastSyncedTime} IST</span>
+            </div>
           </div>
 
-          {/* Full-Width Centralized Search Box aligned with the 3-card Market Pulse Strip below */}
-          <div
-            className={`w-full rounded-2xl p-3.5 sm:p-4 border backdrop-blur-md transition ${
-              isDark
-                ? 'bg-[#111827]/75 border-[#384358]/85 shadow-xl shadow-black/25'
-                : 'bg-white/90 border-[#E6D5CE] shadow-sm shadow-[#541A2E]/6'
-            }`}
-          >
-            <IPOSearchBar
-              ipos={ipos}
-              onSelectIPO={onSelectIPO}
-              onStockFetched={onStockFetched}
-              variant="hero"
-              showQuickPills={true}
-              autoFocus={false}
-            />
-          </div>
-
-          {/* Interactive 3-Zone Quick-Filter Market Pulse Strip (Showcases all 6 palette swatches functionally) */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+          {/* 4-Column Dense Institutional KPI Filter Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
                 setActiveMainSection('IPO_BOARD');
-                setBoardStatusFilter('OPEN');
+                handleStatusFilterChange('OPEN');
               }}
-              className={`dynamic-card text-left rounded-xl p-3.5 border transition flex items-center justify-between gap-3 ${
-                isDark
-                  ? 'bg-[#541A2E]/85 border-[#B51A2B] hover:bg-[#B51A2B]/90'
-                  : 'bg-[#B51A2B] border-[#541A2E]/30 text-white hover:bg-[#9E182A]'
+              className={`text-left rounded-lg border px-3 py-2 transition cursor-pointer ${
+                boardStatusFilter === 'OPEN' && activeMainSection === 'IPO_BOARD'
+                  ? isDark
+                    ? 'bg-emerald-950/50 border-emerald-500/70'
+                    : 'bg-emerald-50 border-emerald-500'
+                  : isDark
+                  ? 'bg-[#1A2438] border-[#2C374C] hover:border-emerald-500/50'
+                  : 'bg-[#FAF8F6] border-[#E4D8D2] hover:border-emerald-400'
               }`}
             >
-              <div>
-                <div className={`text-[11px] font-mono font-semibold uppercase tracking-wide ${isDark ? 'text-[#FFA586]' : 'text-[#FFD6C7]'}`}>
-                  Open For Bidding
-                </div>
-                <div className="font-display text-xl font-extrabold text-white tabular-nums mt-0.5">
-                  {openCount} Live {openCount === 1 ? 'IPO' : 'IPOs'}
-                </div>
+              <div className={`text-[10px] font-mono uppercase tracking-wider ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>
+                Open Now
               </div>
-              <ChevronRight className="h-4 w-4 text-[#FFA586] shrink-0" />
+              <div className={`font-mono text-base font-bold tabular-nums mt-0.5 ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
+                {openCount} <span className="text-[10px] font-normal opacity-70">Live</span>
+              </div>
             </button>
 
             <button
               type="button"
               onClick={() => {
                 setActiveMainSection('IPO_BOARD');
-                setBoardStatusFilter('UPCOMING');
+                handleStatusFilterChange('UPCOMING');
               }}
-              className={`dynamic-card text-left rounded-xl p-3.5 border transition flex items-center justify-between gap-3 ${
-                isDark
-                  ? 'bg-[#384358]/85 border-[#FFA586]/65 hover:border-[#FFA586]'
-                  : 'bg-[#FFA586] border-[#E0876A] text-[#161E2F] hover:bg-[#FF9673]'
+              className={`text-left rounded-lg border px-3 py-2 transition cursor-pointer ${
+                boardStatusFilter === 'UPCOMING' && activeMainSection === 'IPO_BOARD'
+                  ? isDark
+                    ? 'bg-amber-950/50 border-amber-500/70'
+                    : 'bg-amber-50 border-amber-500'
+                  : isDark
+                  ? 'bg-[#1A2438] border-[#2C374C] hover:border-amber-500/50'
+                  : 'bg-[#FAF8F6] border-[#E4D8D2] hover:border-amber-400'
               }`}
             >
-              <div>
-                <div className={`text-[11px] font-mono font-semibold uppercase tracking-wide ${isDark ? 'text-[#FFA586]' : 'text-[#541A2E]'}`}>
-                  Upcoming Pipeline
-                </div>
-                <div className={`font-display text-xl font-extrabold tabular-nums mt-0.5 ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
-                  {upcomingCount} Scheduled
-                </div>
+              <div className={`text-[10px] font-mono uppercase tracking-wider ${isDark ? 'text-amber-300' : 'text-amber-700'}`}>
+                Upcoming
               </div>
-              <ChevronRight className={`h-4 w-4 shrink-0 ${isDark ? 'text-[#FFA586]' : 'text-[#541A2E]'}`} />
+              <div className={`font-mono text-base font-bold tabular-nums mt-0.5 ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
+                {upcomingCount} <span className="text-[10px] font-normal opacity-70">Pipeline</span>
+              </div>
             </button>
 
             <button
               type="button"
               onClick={() => {
                 setActiveMainSection('IPO_BOARD');
-                setBoardStatusFilter('CLOSED');
+                handleStatusFilterChange('CLOSED');
               }}
-              className={`dynamic-card text-left rounded-xl p-3.5 border transition flex items-center justify-between gap-3 ${
-                isDark
-                  ? 'bg-[#161E2F]/90 border-[#384358] hover:border-[#FFA586]/60'
-                  : 'bg-[#242F49] border-[#161E2F] text-white hover:bg-[#161E2F]'
+              className={`text-left rounded-lg border px-3 py-2 transition cursor-pointer ${
+                boardStatusFilter === 'CLOSED' && activeMainSection === 'IPO_BOARD'
+                  ? isDark
+                    ? 'bg-sky-950/50 border-sky-500/70'
+                    : 'bg-sky-50 border-sky-500'
+                  : isDark
+                  ? 'bg-[#1A2438] border-[#2C374C] hover:border-sky-500/50'
+                  : 'bg-[#FAF8F6] border-[#E4D8D2] hover:border-sky-400'
               }`}
             >
-              <div>
-                <div className="text-[11px] font-mono font-semibold uppercase tracking-wide text-[#FFA586]">
-                  Listed &amp; Closed
-                </div>
-                <div className="font-display text-xl font-extrabold text-white tabular-nums mt-0.5">
-                  {closedOrListedCount} Tracked
-                </div>
+              <div className={`text-[10px] font-mono uppercase tracking-wider ${isDark ? 'text-sky-300' : 'text-sky-700'}`}>
+                Closed / Listed
               </div>
-              <ChevronRight className="h-4 w-4 text-[#FFA586] shrink-0" />
+              <div className={`font-mono text-base font-bold tabular-nums mt-0.5 ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
+                {closedOrListedCount} <span className="text-[10px] font-normal opacity-70">Issues</span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setActiveMainSection('IPO_BOARD');
+                handleStatusFilterChange('ALL');
+              }}
+              className={`text-left rounded-lg border px-3 py-2 transition cursor-pointer ${
+                isDark
+                  ? 'bg-[#1A2438] border-[#2C374C] hover:border-slate-500'
+                  : 'bg-[#FAF8F6] border-[#E4D8D2] hover:border-slate-400'
+              }`}
+            >
+              <div className={`text-[10px] font-mono uppercase tracking-wider ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
+                Tracked Corpus
+              </div>
+              <div className={`font-mono text-base font-bold tabular-nums mt-0.5 ${isDark ? 'text-white' : 'text-[#161E2F]'}`}>
+                ₹{Math.round(totalCapitalMobilisedCr * scalar).toLocaleString('en-IN')}{' '}
+                <span className="text-[10px] font-normal opacity-70">{unitLabel.replace(/^₹\s*/, '')}</span>
+              </div>
             </button>
           </div>
         </div>
@@ -625,7 +608,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                   return (
                     <button
                       key={tab.key}
-                      onClick={() => setBoardStatusFilter(tab.key as any)}
+                      onClick={() => handleStatusFilterChange(tab.key as any)}
                       className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 whitespace-nowrap transition ${
                         isActive
                           ? isDark
@@ -656,7 +639,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                 ].map((b) => (
                   <button
                     key={b.key}
-                    onClick={() => setBoardTypeFilter(b.key as any)}
+                    onClick={() => handleBoardTypeFilterChange(b.key as any)}
                     className={`px-3 py-1 rounded-md text-xs font-semibold whitespace-nowrap transition ${
                       boardTypeFilter === b.key
                         ? 'bg-[#B51A2B] text-white shadow-xs'
@@ -728,18 +711,20 @@ export const HomePage: React.FC<HomePageProps> = ({
                   >
                     Company
                   </th>
-                  <th className="py-3.5 px-3 text-right">
+                  <th className="py-3 px-3 text-right whitespace-nowrap">
                     Live GMP <span className={isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}>*</span>
                   </th>
-                  <th className="py-3.5 px-3 text-right">Sub (x)</th>
-                  <th className="py-3.5 px-3">Open – Close</th>
-                  <th className="py-3.5 px-3 text-right">Price</th>
-                  <th className="py-3.5 px-3 text-right">Lot</th>
-                  <th className="py-3.5 px-3 text-right">Issue Size</th>
-                  <th className="py-3.5 px-3">Lead Managers</th>
-                  <th className="py-3.5 px-3">Allotment</th>
-                  <th className="py-3.5 px-3">Listing</th>
-                  <th className="py-3.5 px-4 text-right">Status / Check</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Sub (x)</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">P/E (x)</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Sentiment</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Issue Dates</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Price Band</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Lot</th>
+                  <th className="py-3 px-3 text-right whitespace-nowrap">Issue Size</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Lead Managers</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Allotment</th>
+                  <th className="py-3 px-3 whitespace-nowrap">Listing</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">Status / Check</th>
                 </tr>
               </thead>
               <tbody className={`divide-y ${isDark ? 'divide-[#384358]/60' : 'divide-[#F0E4DF]'}`}>
@@ -969,6 +954,44 @@ export const HomePage: React.FC<HomePageProps> = ({
                         ) : (
                           <span className={isDark ? 'text-slate-500' : 'text-slate-400'}>–</span>
                         )}
+                      </td>
+
+                      {/* Valuation Multiple (P/E vs Peer Median) */}
+                      <td className="py-3.5 px-3 text-right align-top font-mono tabular-nums whitespace-nowrap">
+                        {(() => {
+                          const val = getValuationMultipleSummary(ipo);
+                          return (
+                            <div>
+                              <div className={`font-semibold ${isDark ? 'text-slate-100' : 'text-slate-900'}`}>
+                                {val.issuePe !== null ? `${val.issuePe.toFixed(1)}x` : val.valuationMultipleLabel}
+                              </div>
+                              {val.peerSpreadPct !== null ? (
+                                <div
+                                  className={`text-[9.5px] mt-0.5 ${
+                                    val.peerSpreadPct <= -5
+                                      ? 'text-emerald-500'
+                                      : val.peerSpreadPct >= 15
+                                      ? 'text-rose-500'
+                                      : isDark
+                                      ? 'text-slate-400'
+                                      : 'text-slate-500'
+                                  }`}
+                                >
+                                  {val.peerSpreadPct > 0 ? `+${val.peerSpreadPct.toFixed(0)}%` : `${val.peerSpreadPct.toFixed(0)}%`} vs peers
+                                </div>
+                              ) : (
+                                <div className={`text-[9.5px] mt-0.5 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                                  Ind AS
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
+
+                      {/* Proprietary IPO Dekho Sentiment Index */}
+                      <td className="py-3.5 px-3 text-right align-top whitespace-nowrap">
+                        <SentimentIndexPopover ipo={ipo} isDark={isDark} compact />
                       </td>
 
                       {/* Open - Close + Countdown */}

@@ -1,5 +1,6 @@
 import { IPORecord, SubscriptionRecord, GMPQuote } from '../types/ipo';
 import { autoResolveAllIPOs, getCurrentISTDateString } from './ipoLifecycleEngine';
+import { resolveOfficialCompanyWebsite } from './financialMathEngine';
 
 // Strictly allowlisted public Indian primary market data feeds
 const CHITTORGARH_HOST = 'https://webnodejs.chittorgarh.com/cloud/report/data-read';
@@ -757,7 +758,7 @@ function buildSynthesizedIPORecord(
         { name: 'Managing Director & Promoter', designation: 'Managing Director' },
         { name: 'Chief Financial Officer', designation: 'CFO' },
       ],
-      websiteUrl: 'https://www.sebi.gov.in/filings/public-issues.html',
+      websiteUrl: resolveOfficialCompanyWebsite(cal.cleanName).url,
       tamSamSom: {
         tam: `Indian ${industry} Addressable Market`,
         sam: `Organized ${subIndustry} Segment`,

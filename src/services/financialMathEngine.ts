@@ -435,6 +435,303 @@ export function getQuantitativeScoreBreakdown(ipo: IPORecord): {
 }
 
 /**
+ * Deterministic 5-Factor Institutional DuPont ROE Decomposition (Zero LLM Math)
+ * ROE = Tax Burden (PAT/PBT) × Interest Burden (PBT/EBIT) × EBIT Margin (EBIT/Rev) × Asset Turnover (Rev/Assets) × Equity Multiplier (Assets/Net Worth)
+ */
+export interface FiveFactorDuPontRow {
+  fiscalYear: string;
+  taxBurden: number; // PAT / PBT (x)
+  interestBurden: number; // PBT / EBIT (x)
+  operatingMarginPct: number; // EBIT / Revenue (%)
+  assetTurnover: number; // Revenue / Total Assets (x)
+  equityMultiplier: number; // Total Assets / Net Worth (x)
+  fiveFactorRoePct: number; // %
+}
+
+export function computeFiveFactorDuPont(statement: FinancialStatementRow): FiveFactorDuPontRow {
+  const rev = Number(statement.revenueOperations) || 0;
+  const ebitda = Number(statement.ebitda) || 0;
+  const dep = Number(statement.depreciationAmortisation) || 0;
+  const ebit = Number(statement.ebit) || Number((ebitda - dep).toFixed(2));
+  const finCost = Number(statement.financeCosts) || 0;
+  const pbt = Number(statement.pbt) || Number((ebit - finCost + (Number(statement.otherIncome) || 0)).toFixed(2));
+  const pat = Number(statement.pat) || 0;
+  const netWorth = Number(statement.netWorth) || 0;
+  const totalDebt =
+    (Number(statement.longTermBorrowings) || 0) + (Number(statement.shortTermBorrowings) || 0);
+  const totalAssets = Number(statement.totalAssets) || Math.max(netWorth + totalDebt, 1);
+
+  const taxBurden = pbt !== 0 ? Number((pat / pbt).toFixed(2)) : 0;
+  const interestBurden = ebit !== 0 ? Number((pbt / ebit).toFixed(2)) : 0;
+  const operatingMarginPct = rev > 0 ? Number(((ebit / rev) * 100).toFixed(2)) : 0;
+  const assetTurnover = totalAssets > 0 ? Number((rev / totalAssets).toFixed(2)) : 0;
+  const equityMultiplier = netWorth > 0 ? Number((totalAssets / netWorth).toFixed(2)) : 0;
+
+  const computedRoe =
+    taxBurden * interestBurden * (operatingMarginPct / 100) * assetTurnover * equityMultiplier * 100;
+  const fiveFactorRoePct = Number.isFinite(computedRoe) ? Number(computedRoe.toFixed(2)) : 0;
+
+  return {
+    fiscalYear: statement.fiscalYear,
+    taxBurden,
+    interestBurden,
+    operatingMarginPct,
+    assetTurnover,
+    equityMultiplier,
+    fiveFactorRoePct,
+  };
+}
+
+/**
+ * Proprietary IPO Dekho Sentiment Index (0–100 Deterministic Composite)
+ * Combines:
+ * 1. QIB / NII Subscription Velocity (40% weight)
+ * 2. Anchor Book Quality & Coverage (30% weight)
+ * 3. Valuation Discount / Premium vs. Listed Peers (30% weight)
+ */
+export interface SentimentIndexPillar {
+  key: 'SUBSCRIPTION_VELOCITY' | 'ANCHOR_QUALITY' | 'PEER_VALUATION';
+  label: string;
+  weightPct: number;
+  score: number;
+  maxScore: number;
+  metricSummary: string;
+  sourceLabel: string;
+}
+
+export interface IPOSentimentIndexResult {
+  score: number; // 0-100 rounded integer
+  band: 'HIGH CONVICTION' | 'CONSTRUCTIVE' | 'BALANCED' | 'CAUTIOUS';
+  valuationMultipleLabel: string;
+  issuePe: number | null;
+  peerMedianPe: number | null;
+  peerSpreadPct: number | null; // negative = discount, positive = premium
+  peerSpreadLabel: string;
+  pillars: SentimentIndexPillar[];
+  methodologyNote: string;
+  auditSources: string[];
+}
+
+export function getValuationMultipleSummary(ipo: IPORecord): {
+  issuePe: number | null;
+  peerMedianPe: number | null;
+  peerSpreadPct: number | null;
+  valuationMultipleLabel: string;
+  peerSpreadLabel: string;
+} {
+  const fins = ipo.financials || [];
+  const latest = fins[fins.length - 1];
+  const postShares =
+    ipo.issue.postIssueSharesCr ||
+    Number(((ipo.issue.preIssueSharesCr || 0) + (ipo.issue.freshIssueSharesCr || 0)).toFixed(4));
+  const postIssueMcap = ipo.issue.priceBandHigh > 0 && postShares > 0 ? ipo.issue.priceBandHigh * postShares : 0;
+
+  let issuePe: number | null = null;
+  if (latest && latest.pat > 0 && postIssueMcap > 0) {
+    // Annualize stub periods if < 12 months
+    const annualizedPat =
+      latest.periodMonths && latest.periodMonths > 0 && latest.periodMonths < 12
+        ? (latest.pat / latest.periodMonths) * 12
+        : latest.pat;
+    if (annualizedPat > 0) {
+      const computed = postIssueMcap / annualizedPat;
+      if (Number.isFinite(computed) && computed > 0 && computed < 500) {
+        issuePe = Number(computed.toFixed(1));
+      }
+    }
+  } else if (latest && latest.pat > 0 && ipo.issue.totalIssueSizeCr > 0 && !ipo.issue.isPriceBandTba) {
+    // Fallback if postIssueSharesCr is omitted: estimate only if EV/PE exists in peer comparison
+    issuePe = null;
+  }
+
+  const peerPes = (ipo.peerComparison || [])
+    .map((p) => Number(p.peRatio))
+    .filter((v) => Number.isFinite(v) && v > 0 && v < 400)
+    .sort((a, b) => a - b);
+
+  let peerMedianPe: number | null = null;
+  if (peerPes.length > 0) {
+    const mid = Math.floor(peerPes.length / 2);
+    peerMedianPe =
+      peerPes.length % 2 === 1
+        ? Number(peerPes[mid].toFixed(1))
+        : Number(((peerPes[mid - 1] + peerPes[mid]) / 2).toFixed(1));
+  }
+
+  let peerSpreadPct: number | null = null;
+  let peerSpreadLabel = 'Peer Benchmark Awaited';
+  if (issuePe !== null && peerMedianPe !== null && peerMedianPe > 0) {
+    peerSpreadPct = Number((((issuePe - peerMedianPe) / peerMedianPe) * 100).toFixed(1));
+    if (peerSpreadPct <= -5) {
+      peerSpreadLabel = `${Math.abs(peerSpreadPct).toFixed(0)}% Discount vs Peers`;
+    } else if (peerSpreadPct >= 5) {
+      peerSpreadLabel = `+${peerSpreadPct.toFixed(0)}% Premium vs Peers`;
+    } else {
+      peerSpreadLabel = 'In-line with Peers';
+    }
+  } else if (latest && latest.pat < 0) {
+    peerSpreadLabel = 'Loss-making (N/M P/E)';
+  }
+
+  const valuationMultipleLabel =
+    issuePe !== null ? `${issuePe.toFixed(1)}x P/E` : latest && latest.pat < 0 ? 'Loss (N/M)' : 'TBA';
+
+  return {
+    issuePe,
+    peerMedianPe,
+    peerSpreadPct,
+    valuationMultipleLabel,
+    peerSpreadLabel,
+  };
+}
+
+const MARQUEE_ANCHOR_PATTERN =
+  /hdfc|icici|sbi|nippon|kotak|axis|mirae|aditya birla|motilal|quant|morgan stanley|goldman|blackrock|nomura|fidelity|jp morgan|abu dhabi|gic|singapore|vanguard|societe generale|hsbc|whiteoak|dsp|uti|franklin|invesco|tata|canara|bandhan/i;
+
+export function computeIPOSentimentIndex(ipo: IPORecord): IPOSentimentIndexResult {
+  // 1. QIB / NII Subscription Velocity (40 points max)
+  const qibSub =
+    ipo.subscriptions.find(
+      (s) => s.category.toLowerCase().includes('qib') || s.category.toLowerCase().includes('qualified')
+    )?.multiplier || 0;
+  const niiSub =
+    ipo.subscriptions.find(
+      (s) => s.category.toLowerCase().includes('nii') || s.category.toLowerCase().includes('non-institutional')
+    )?.multiplier || 0;
+  const overallSub =
+    ipo.subscriptions.find(
+      (s) => s.category.toLowerCase().includes('total') || s.category.toLowerCase().includes('overall')
+    )?.multiplier || 0;
+  const latestGmp = ipo.gmpQuotes[0]?.gmp ?? 0;
+  const latestGmpPct =
+    ipo.issue.priceBandHigh > 0 ? Number(((latestGmp / ipo.issue.priceBandHigh) * 100).toFixed(1)) : 0;
+
+  let subScore = 20;
+  let subSummary = '';
+  let subSource = 'Source: NSE/BSE Exchange Feed';
+
+  if (qibSub > 0 || niiSub > 0 || overallSub > 0) {
+    // Weighted institutional demand velocity (QIB 65% + NII 35%)
+    const weightedMult = qibSub * 0.65 + niiSub * 0.35;
+    if (weightedMult >= 50) subScore = 39;
+    else if (weightedMult >= 25) subScore = 36;
+    else if (weightedMult >= 10) subScore = 32;
+    else if (weightedMult >= 3) subScore = 27;
+    else if (weightedMult >= 1) subScore = 22;
+    else subScore = 14;
+    subSummary = `QIB ${qibSub.toFixed(1)}x · NII ${niiSub.toFixed(1)}x · Total ${overallSub.toFixed(1)}x`;
+  } else {
+    // Pre-open issue: rely conservatively on indicative market GMP momentum without overstating
+    subSource = 'Source: Pre-Open GMP Aggregator (Indicative)';
+    if (latestGmpPct >= 30) subScore = 31;
+    else if (latestGmpPct >= 15) subScore = 27;
+    else if (latestGmpPct >= 5) subScore = 23;
+    else if (latestGmpPct > 0) subScore = 20;
+    else if (latestGmpPct === 0) subScore = 18;
+    else subScore = 11;
+    subSummary =
+      ipo.issue.status === 'UPCOMING'
+        ? `Bidding Pending · Indicative GMP ${latestGmpPct >= 0 ? '+' : ''}${latestGmpPct.toFixed(1)}%`
+        : 'Exchange Subscription Feed Awaited';
+  }
+
+  // 2. Anchor Book Quality & Marquee Participation (30 points max)
+  const anchors = ipo.anchorInvestors || [];
+  const totalAnchorCr = anchors.reduce((sum, a) => sum + (Number(a.allocationAmountCr) || 0), 0);
+  const marqueeCount = anchors.filter((a) => MARQUEE_ANCHOR_PATTERN.test(a.name || '')).length;
+  const anchorCoveragePct =
+    ipo.issue.totalIssueSizeCr > 0 ? Number(((totalAnchorCr / ipo.issue.totalIssueSizeCr) * 100).toFixed(1)) : 0;
+
+  let anchorScore = 15;
+  let anchorSummary = 'Anchor Book Allocation Pending';
+  if (anchors.length > 0) {
+    const countPts = Math.min(12, anchors.length * 2.2);
+    const marqueePts = Math.min(10, marqueeCount * 2.5);
+    const coveragePts = anchorCoveragePct >= 25 ? 8 : anchorCoveragePct >= 15 ? 6 : anchorCoveragePct > 0 ? 4 : 2;
+    anchorScore = Math.min(30, Math.round(countPts + marqueePts + coveragePts));
+    anchorSummary = `${anchors.length} Anchors (${marqueeCount} Marquee MF/FPI) · ₹${totalAnchorCr.toFixed(0)} Cr (${anchorCoveragePct}%)`;
+  } else if (ipo.issue.boardType === 'SME') {
+    anchorScore = 16;
+    anchorSummary = 'SME Issue · Institutional Anchor Disclosure Optional';
+  }
+
+  // 3. Valuation Discount / Premium vs. Listed Peers (30 points max)
+  const valSummary = getValuationMultipleSummary(ipo);
+  let valScore = 17;
+  if (valSummary.peerSpreadPct !== null) {
+    if (valSummary.peerSpreadPct <= -25) valScore = 29;
+    else if (valSummary.peerSpreadPct <= -10) valScore = 26;
+    else if (valSummary.peerSpreadPct <= 5) valScore = 22;
+    else if (valSummary.peerSpreadPct <= 25) valScore = 17;
+    else if (valSummary.peerSpreadPct <= 50) valScore = 13;
+    else valScore = 9;
+  } else if (valSummary.issuePe !== null) {
+    valScore = valSummary.issuePe <= 20 ? 24 : valSummary.issuePe <= 35 ? 20 : valSummary.issuePe <= 55 ? 16 : 12;
+  }
+
+  const totalScore = Math.max(0, Math.min(100, Math.round(subScore + anchorScore + valScore)));
+  const band: IPOSentimentIndexResult['band'] =
+    totalScore >= 78
+      ? 'HIGH CONVICTION'
+      : totalScore >= 62
+      ? 'CONSTRUCTIVE'
+      : totalScore >= 46
+      ? 'BALANCED'
+      : 'CAUTIOUS';
+
+  const pillars: SentimentIndexPillar[] = [
+    {
+      key: 'SUBSCRIPTION_VELOCITY',
+      label: 'QIB / NII Subscription Velocity',
+      weightPct: 40,
+      score: subScore,
+      maxScore: 40,
+      metricSummary: subSummary,
+      sourceLabel: subSource,
+    },
+    {
+      key: 'ANCHOR_QUALITY',
+      label: 'Anchor Book Quality & Coverage',
+      weightPct: 30,
+      score: anchorScore,
+      maxScore: 30,
+      metricSummary: anchorSummary,
+      sourceLabel: 'Source: Exchange Anchor Allocation Filing',
+    },
+    {
+      key: 'PEER_VALUATION',
+      label: 'Valuation Spread vs. Listed Peers',
+      weightPct: 30,
+      score: valScore,
+      maxScore: 30,
+      metricSummary:
+        valSummary.issuePe !== null && valSummary.peerMedianPe !== null
+          ? `Issue P/E ${valSummary.issuePe}x vs Peer Median ${valSummary.peerMedianPe}x (${valSummary.peerSpreadLabel})`
+          : valSummary.peerSpreadLabel,
+      sourceLabel: 'Source: SEBI RHP Ind AS & Listed Peer Multiples',
+    },
+  ];
+
+  return {
+    score: totalScore,
+    band,
+    valuationMultipleLabel: valSummary.valuationMultipleLabel,
+    issuePe: valSummary.issuePe,
+    peerMedianPe: valSummary.peerMedianPe,
+    peerSpreadPct: valSummary.peerSpreadPct,
+    peerSpreadLabel: valSummary.peerSpreadLabel,
+    pillars,
+    methodologyNote:
+      'IPO Dekho Sentiment Index (0–100) is a deterministic institutional composite weighting QIB/NII Subscription Velocity (40%), Anchor Book Quality & Marquee Participation (30%), and Valuation Discount/Premium vs. Listed Peers (30%). Provided strictly for analytical research; not SEBI investment advice.',
+    auditSources: [
+      'NSE/BSE Live Subscription Feed',
+      'Exchange Anchor Allocation Circular',
+      'SEBI RHP Restated Ind AS & Peer Multiples',
+    ],
+  };
+}
+
+/**
  * Strict Pre-Publish Validation Engine (Blocks Save/Publish if violated)
  */
 export interface PrePublishValidationResult {
@@ -550,3 +847,102 @@ export const SandboxedRhpUploadSchema = z.object({
 });
 
 export type SandboxedRhpUploadInput = z.infer<typeof SandboxedRhpUploadSchema>;
+
+const GENERIC_FILING_PORTAL_PATTERN =
+  /sebi\.gov\.in\/filings|bseindia\.com\/stock-share-price|nseindia\.com\/market-data|chittorgarh\.com/i;
+
+const VERIFIED_COMPANY_WEBSITES: Record<string, string> = {
+  encubeethicals: 'https://www.encubeethicals.com',
+  integrismedtech: 'https://www.integrismedtech.com',
+  travelstacktech: 'https://www.travelplusapp.com',
+  tmctransformers: 'https://www.tmc-india.com',
+  vishwasrefoilsconsumer: 'https://www.vishwasrefoils.com',
+  shreebalajeetapespackaging: 'https://www.shreebalajeegroup.com',
+  shreyasfabtech: 'https://www.shreyas.biz',
+  gujaratvictoryforging: 'https://www.gvfpl.com',
+  yogirajpowertech: 'https://www.yogirajpowertech.com',
+  cloudinteriors: 'https://www.cloudinteriors.in',
+  foodlinkfbholdings: 'https://www.foodlink.global',
+  airprotechnology: 'https://www.airproindia.com',
+  matangirubber: 'https://www.matangirubber.com',
+  ajpackaging: 'https://www.ajpack.net',
+  monomarkengineering: 'https://www.monomark.co.in',
+  swarababyproducts: 'https://www.swarababy.com',
+  lalbabaengineering: 'https://www.lalbabagroup.com',
+  atombergtechnologies: 'https://www.atomberg.com',
+  oravelstays: 'https://www.oyorooms.com',
+  oravelstaysoyo: 'https://www.oyorooms.com',
+  oyo: 'https://www.oyorooms.com',
+  svatantramicrofin: 'https://www.svatantramicrofin.com',
+  veritasfinance: 'https://www.veritasfin.in',
+  incredholdings: 'https://www.incred.com',
+  socialworthtechnologies: 'https://www.fibe.in',
+  hotelpolotowers: 'https://www.hotelpolotowers.com',
+  milestonegears: 'https://www.milestonegroup.co.in',
+  mehtahitechindustries: 'https://www.mehtaindia.com',
+  ndrinvittrustinvit: 'https://www.ndrinvit.com',
+  applcontainers: 'https://www.applcontainers.com',
+  sillvertonindustries: 'https://www.sillverton.com',
+};
+
+function normalizeWebsiteLookupKey(companyName: string): string {
+  return companyName
+    .toLowerCase()
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/&/g, ' ')
+    .replace(/\b(limited|ltd|india|private|pvt|ipo|plc|co|and)\b/g, ' ')
+    .replace(/[^a-z0-9]/g, '')
+    .trim();
+}
+
+/**
+ * Resolves the real official corporate website URL for a company,
+ * preventing generic SEBI RHP / exchange filing URLs from appearing as the company website.
+ */
+export function resolveOfficialCompanyWebsite(
+  companyName: string,
+  rawWebsiteUrl?: string
+): { url: string; displayLabel: string; isDirectOfficial: boolean } {
+  const trimmed = (rawWebsiteUrl || '').trim();
+  const hasRealCompanyUrl =
+    trimmed.length > 0 &&
+    /^https?:\/\//i.test(trimmed) &&
+    !GENERIC_FILING_PORTAL_PATTERN.test(trimmed);
+
+  if (hasRealCompanyUrl) {
+    return {
+      url: trimmed,
+      displayLabel: trimmed.replace(/^https?:\/\//i, '').replace(/\/$/, ''),
+      isDirectOfficial: true,
+    };
+  }
+
+  const key = normalizeWebsiteLookupKey(companyName);
+  const exactMatch = VERIFIED_COMPANY_WEBSITES[key];
+  if (exactMatch) {
+    return {
+      url: exactMatch,
+      displayLabel: exactMatch.replace(/^https?:\/\//i, '').replace(/\/$/, ''),
+      isDirectOfficial: true,
+    };
+  }
+
+  const partialMatch = Object.entries(VERIFIED_COMPANY_WEBSITES).find(
+    ([k]) => key.includes(k) || (key.length >= 6 && k.includes(key))
+  );
+  if (partialMatch) {
+    return {
+      url: partialMatch[1],
+      displayLabel: partialMatch[1].replace(/^https?:\/\//i, '').replace(/\/$/, ''),
+      isDirectOfficial: true,
+    };
+  }
+
+  const cleanName = companyName.replace(/\s+IPO$/i, '').trim();
+  return {
+    url: `https://www.google.com/search?q=${encodeURIComponent(`${cleanName} official website`)}`,
+    displayLabel: `${cleanName} Official Website`,
+    isDirectOfficial: false,
+  };
+}
+
