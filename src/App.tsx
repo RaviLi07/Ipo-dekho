@@ -34,6 +34,7 @@ import { ScoreMethodologyPopover } from './components/ScoreMethodologyPopover';
 import { SentimentIndexPopover } from './components/SentimentIndexPopover';
 import { trackDownloadAsset, trackEvent, trackModelInteraction } from './services/telemetryTracker';
 import { isSafeHttpUrl } from './types/admin';
+import type { LivePrimaryMarketMeta } from './services/livePrimaryMarketFeed';
 
 export interface LiveCellDelta {
   gmpDir?: 'up' | 'down';
@@ -81,6 +82,7 @@ function AppContent() {
     tab: 'SEBI_DISCLAIMER',
   });
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string>('');
+  const [liveMeta, setLiveMeta] = useState<LivePrimaryMarketMeta | null>(null);
   const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [liveDeltaMap, setLiveDeltaMap] = useState<Record<string, LiveCellDelta>>({});
@@ -94,26 +96,33 @@ function AppContent() {
     | 'SIGNALS_RISKS_AI'
   >('OVERVIEW');
 
-  // Track dwell-time telemetry whenever user switches analytical tabs or leaves an IPO
+  // Track dwell-time telemetry whenever user views homepage, switches analytical tabs, hides tab, or enters Admin
   const tabStartRef = useRef<{ tab: string; ipoSlug: string; ipoName: string; startedAt: number } | null>(null);
-  React.useEffect(() => {
-    const now = Date.now();
+  const flushCurrentDwell = useCallback((resetStart = false) => {
     const prev = tabStartRef.current;
-    const mapTelemetryModel = (tabKey: string) => {
-      if (tabKey === 'VALUATION_DUPONT') return 'VALUATION_DCF';
-      if (tabKey === 'SIGNALS_RISKS_AI') return 'GMP_TRACKER';
-      return tabKey;
-    };
-    if (prev) {
-      const durationSec = Math.max(1, Math.round((now - prev.startedAt) / 1000));
-      trackModelInteraction({
-        modelType: mapTelemetryModel(prev.tab),
-        ipoSlug: prev.ipoSlug,
-        ipoName: prev.ipoName,
-        action: 'tab_dwell',
-        durationSec,
-      });
+    if (!prev) return;
+    const now = Date.now();
+    const durationSec = Math.max(1, Math.round((now - prev.startedAt) / 1000));
+    trackModelInteraction({
+      modelType: prev.tab,
+      ipoSlug: prev.ipoSlug,
+      ipoName: prev.ipoName,
+      action: 'tab_dwell',
+      durationSec,
+    });
+    if (resetStart) {
+      tabStartRef.current = { ...prev, startedAt: now };
+    } else {
+      tabStartRef.current = null;
     }
+  }, []);
+
+  React.useEffect(() => {
+    flushCurrentDwell(false);
+    if (isAdminView) {
+      return;
+    }
+    const now = Date.now();
     if (selectedIPO) {
       const slug = getIPOSlug(selectedIPO);
       tabStartRef.current = {
@@ -123,16 +132,45 @@ function AppContent() {
         startedAt: now,
       };
       trackModelInteraction({
-        modelType: mapTelemetryModel(activeTab),
+        modelType: activeTab,
         ipoSlug: slug,
         ipoName: selectedIPO.company.name,
         action: 'tab_open',
         durationSec: 0,
       });
     } else {
-      tabStartRef.current = null;
+      tabStartRef.current = {
+        tab: 'HOMEPAGE_WATCHBOARD',
+        ipoSlug: 'homepage-watchboard',
+        ipoName: 'Live Watchboard',
+        startedAt: now,
+      };
+      trackModelInteraction({
+        modelType: 'HOMEPAGE_WATCHBOARD',
+        ipoSlug: 'homepage-watchboard',
+        ipoName: 'Live Watchboard',
+        action: 'page_view',
+        durationSec: 0,
+      });
     }
-  }, [selectedIPO?.company.cin, activeTab]);
+  }, [isAdminView, selectedIPO?.company.cin, activeTab, flushCurrentDwell]);
+
+  React.useEffect(() => {
+    const handleVisibilityOrHide = () => {
+      if (document.visibilityState === 'hidden') {
+        flushCurrentDwell(true);
+      }
+    };
+    const handlePageHide = () => {
+      flushCurrentDwell(false);
+    };
+    document.addEventListener('visibilitychange', handleVisibilityOrHide);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityOrHide);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [flushCurrentDwell]);
 
   // Discrete Ctrl+Shift+A / Cmd+Shift+A shortcut for authorized operators to open Admin Console
   React.useEffect(() => {
@@ -206,8 +244,12 @@ function AppContent() {
     }
   };
 
-  const applyRemoteRegistry = useCallback((remoteIpos: IPORecord[], syncedAt?: string) => {
-    if (!Array.isArray(remoteIpos) || remoteIpos.length === 0) return;
+  const applyRemoteRegistry = useCallback(
+    (remoteIpos: IPORecord[], syncedAt?: string, meta?: LivePrimaryMarketMeta | null) => {
+      if (meta) {
+        setLiveMeta(meta);
+      }
+      if (!Array.isArray(remoteIpos) || remoteIpos.length === 0) return;
 
     const remoteByCin = new Map<string, IPORecord>(
       remoteIpos.map((item) => [item.company.cin.toUpperCase(), item])
@@ -296,7 +338,9 @@ function AppContent() {
 
     setLastLiveSyncAt(syncedAt || new Date().toISOString());
     setNowTick(now);
-  }, []);
+    },
+    []
+  );
 
   // Expire brief cell change flashes after 5 seconds
   React.useEffect(() => {
@@ -352,7 +396,7 @@ function AppContent() {
         if (signal?.aborted) return;
         if (!payload?.success || !Array.isArray(payload.data) || payload.data.length === 0) return;
 
-        applyRemoteRegistry(payload.data, payload.syncedAt);
+        applyRemoteRegistry(payload.data, payload.syncedAt, payload.liveMeta);
       } catch (err) {
         if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
         console.warn('Live NSE/BSE IPO registry sync temporarily unavailable; using cached data.');
@@ -379,7 +423,7 @@ function AppContent() {
             const payload = JSON.parse(evt.data);
             if (payload?.success && Array.isArray(payload.data)) {
               sseConnectedRef.current = true;
-              applyRemoteRegistry(payload.data, payload.syncedAt);
+              applyRemoteRegistry(payload.data, payload.syncedAt, payload.liveMeta);
             }
           } catch {
             // Ignore malformed SSE event
@@ -573,6 +617,8 @@ function AppContent() {
         >
           <AdminConsole
             allIPOs={allIPOs}
+            publicIPOs={publicIPOs}
+            liveMeta={liveMeta}
             onUpdateIPO={handleAdminUpdateIPO}
             onAddIPO={handleAdminAddIPO}
             onReplaceAllIPOs={handleAdminReplaceAllIPOs}

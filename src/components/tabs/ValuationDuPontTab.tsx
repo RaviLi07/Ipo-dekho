@@ -2,6 +2,8 @@ import React, { lazy, Suspense } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
 import { Layers, TrendingUp } from 'lucide-react';
+import { getIPOSlug } from '../../services/financialMathEngine';
+import { trackModelInteraction } from '../../services/telemetryTracker';
 
 const RatiosDuPontTab = lazy(() =>
   import('./RatiosDuPontTab').then((m) => ({ default: m.RatiosDuPontTab }))
@@ -19,7 +21,13 @@ interface ValuationDuPontTabProps {
 export const ValuationDuPontTab: React.FC<ValuationDuPontTabProps> = ({ ipo, scalar, unitLabel }) => {
   const { isDark } = useTheme();
 
-  const scrollToSection = (id: string) => {
+  const scrollToSection = (id: string, modelType: 'RATIOS_DUPONT' | 'VALUATION_DCF') => {
+    trackModelInteraction({
+      modelType,
+      ipoSlug: getIPOSlug(ipo),
+      ipoName: ipo.company.name,
+      action: 'sub_section_jump',
+    });
     const el = document.getElementById(id);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -58,7 +66,7 @@ export const ValuationDuPontTab: React.FC<ValuationDuPontTabProps> = ({ ipo, sca
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
           <button
             type="button"
-            onClick={() => scrollToSection('section-dupont-ratios')}
+            onClick={() => scrollToSection('section-dupont-ratios', 'RATIOS_DUPONT')}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold transition cursor-pointer ${
               isDark
                 ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-purple-500'
@@ -70,7 +78,7 @@ export const ValuationDuPontTab: React.FC<ValuationDuPontTabProps> = ({ ipo, sca
           </button>
           <button
             type="button"
-            onClick={() => scrollToSection('section-valuation-dcf')}
+            onClick={() => scrollToSection('section-valuation-dcf', 'VALUATION_DCF')}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold transition cursor-pointer ${
               isDark
                 ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-emerald-500'

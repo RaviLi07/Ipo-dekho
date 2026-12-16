@@ -87,6 +87,15 @@ export interface PaywallAnalyticsSummary {
   topPaywallIpos: PaywallIpoDemandEntry[];
 }
 
+export interface AnalyzedIpoEntry {
+  ipoSlug: string;
+  ipoName: string;
+  views: number;
+  downloads: number;
+  totalDwellSec: number;
+  lastActivityIst: string;
+}
+
 export interface AdminAnalyticsSummary {
   range: '24h' | '7d' | '30d' | 'all';
   generatedAtIst: string;
@@ -104,6 +113,7 @@ export interface AdminAnalyticsSummary {
   };
   downloadsByType: Record<AssetDownloadType, number>;
   paywallAnalytics: PaywallAnalyticsSummary;
+  topAnalyzedIpos: AnalyzedIpoEntry[];
   downloadLeaderboard: DownloadLeaderboardEntry[];
   engagementHeatmap: FeatureEngagementCell[];
   searchGapReport: SearchGapEntry[];

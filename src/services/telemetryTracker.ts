@@ -10,19 +10,29 @@ function dispatchTelemetryEvent(payload: TelemetryEventInput): void {
   if (typeof window === 'undefined') return;
   try {
     const body = JSON.stringify(payload);
+    if (typeof fetch === 'function') {
+      void fetch(TELEMETRY_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true,
+        cache: 'no-store',
+      }).catch(() => {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          try {
+            const blob = new Blob([body], { type: 'application/json' });
+            navigator.sendBeacon(TELEMETRY_ENDPOINT, blob);
+          } catch {
+            // Telemetry failures must never disrupt user workflows
+          }
+        }
+      });
+      return;
+    }
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
       const blob = new Blob([body], { type: 'application/json' });
-      const queued = navigator.sendBeacon(TELEMETRY_ENDPOINT, blob);
-      if (queued) return;
+      navigator.sendBeacon(TELEMETRY_ENDPOINT, blob);
     }
-    void fetch(TELEMETRY_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body,
-      keepalive: true,
-    }).catch(() => {
-      // Telemetry failures must never disrupt user workflows
-    });
   } catch {
     // Ignore client serialization/transport errors silently
   }

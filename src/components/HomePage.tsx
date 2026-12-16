@@ -28,7 +28,7 @@ import {
   getValuationMultipleSummary,
 } from '../services/financialMathEngine';
 import { SentimentIndexPopover } from './SentimentIndexPopover';
-import { trackSearchAndFilter } from '../services/telemetryTracker';
+import { trackModelInteraction, trackSearchAndFilter } from '../services/telemetryTracker';
 import type { LiveCellDelta } from '../App';
 
 interface HomePageProps {
@@ -408,11 +408,12 @@ export const HomePage: React.FC<HomePageProps> = ({
         throw new Error('No matching NSE/BSE company found.');
       }
       const payload = await resp.json();
-      if (payload?.ipo) {
+      const remoteRecord: IPORecord | undefined = payload?.data || payload?.ipo;
+      if (remoteRecord) {
         trackSearchAndFilter({ query: q, resultCount: 1, activeFilters: { surface: 'hero_search_remote' } });
-        if (onStockFetched) onStockFetched(payload.ipo);
+        if (onStockFetched) onStockFetched(remoteRecord);
         setHeroDropdownOpen(false);
-        onSelectIPO(payload.ipo);
+        onSelectIPO(remoteRecord);
       } else {
         trackSearchAndFilter({ query: q, resultCount: 0, activeFilters: { surface: 'hero_search' } });
         setHeroError(`No NSE/BSE issuer found for "${q}".`);
@@ -809,7 +810,15 @@ export const HomePage: React.FC<HomePageProps> = ({
       >
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={() => setActiveMainSection('IPO_BOARD')}
+            onClick={() => {
+              setActiveMainSection('IPO_BOARD');
+              trackModelInteraction({
+                modelType: 'HOMEPAGE_WATCHBOARD',
+                ipoSlug: 'homepage-watchboard',
+                ipoName: 'Live Watchboard',
+                action: 'section_switch',
+              });
+            }}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
               activeMainSection === 'IPO_BOARD'
                 ? 'bg-gradient-to-r from-[#B51A2B] to-[#541A2E] text-white shadow-md shadow-[#541A2E]/40'
@@ -823,7 +832,15 @@ export const HomePage: React.FC<HomePageProps> = ({
           </button>
 
           <button
-            onClick={() => setActiveMainSection('ALL_SCREENER')}
+            onClick={() => {
+              setActiveMainSection('ALL_SCREENER');
+              trackModelInteraction({
+                modelType: 'SCREENER_DIRECTORY',
+                ipoSlug: 'screener-directory',
+                ipoName: 'Screener Directory',
+                action: 'section_switch',
+              });
+            }}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
               activeMainSection === 'ALL_SCREENER'
                 ? 'bg-gradient-to-r from-[#B51A2B] to-[#541A2E] text-white shadow-md shadow-[#541A2E]/40'
@@ -837,7 +854,15 @@ export const HomePage: React.FC<HomePageProps> = ({
           </button>
 
           <button
-            onClick={() => setActiveMainSection('IPO_DOSSIERS')}
+            onClick={() => {
+              setActiveMainSection('IPO_DOSSIERS');
+              trackModelInteraction({
+                modelType: 'HOMEPAGE_WATCHBOARD',
+                ipoSlug: 'deep-dossier-cards',
+                ipoName: 'Deep Dossier Cards',
+                action: 'section_switch',
+              });
+            }}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
               activeMainSection === 'IPO_DOSSIERS'
                 ? 'bg-gradient-to-r from-[#B51A2B] to-[#541A2E] text-white shadow-md shadow-[#541A2E]/40'
@@ -896,7 +921,15 @@ export const HomePage: React.FC<HomePageProps> = ({
                 {onRefreshLive && (
                   <button
                     type="button"
-                    onClick={onRefreshLive}
+                    onClick={() => {
+                      trackModelInteraction({
+                        modelType: 'HOMEPAGE_WATCHBOARD',
+                        ipoSlug: 'homepage-watchboard',
+                        ipoName: 'Live Watchboard',
+                        action: 'refresh_live_feeds',
+                      });
+                      onRefreshLive();
+                    }}
                     disabled={isSyncingLive}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition ${
                       isDark
@@ -1521,7 +1554,15 @@ export const HomePage: React.FC<HomePageProps> = ({
               ].map((tab) => (
                 <button
                   key={tab.key}
-                  onClick={() => setScreenerCategory(tab.key as any)}
+                  onClick={() => {
+                    const nextCat = tab.key as any;
+                    setScreenerCategory(nextCat);
+                    trackSearchAndFilter({
+                      query: directorySearch.trim(),
+                      resultCount: filteredMasterStocks.length,
+                      activeFilters: { surface: 'screener_directory', category: String(nextCat) },
+                    });
+                  }}
                   className={`px-3 py-1.5 rounded-lg text-[11px] font-mono whitespace-nowrap transition ${
                     screenerCategory === tab.key
                       ? 'bg-[#B51A2B] text-white font-bold shadow-xs'

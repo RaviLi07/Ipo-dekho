@@ -82,6 +82,7 @@ export const AdminTab2LiveOverride: React.FC<AdminTab2LiveOverrideProps> = ({
 }) => {
   const [includeListed, setIncludeListed] = useState(false);
   const [drafts, setDrafts] = useState<Record<string, RowDraft>>({});
+  const [dirtyCins, setDirtyCins] = useState<Record<string, boolean>>({});
   const [savingCin, setSavingCin] = useState<string | null>(null);
   const [rowErrorByCin, setRowErrorByCin] = useState<Record<string, string>>({});
 
@@ -112,13 +113,13 @@ export const AdminTab2LiveOverride: React.FC<AdminTab2LiveOverrideProps> = ({
       const next: Record<string, RowDraft> = { ...prev };
       for (const ipo of activeRows) {
         const key = ipo.company.cin.toUpperCase();
-        if (!next[key]) {
+        if (!dirtyCins[key]) {
           next[key] = buildDraftFromIpo(ipo);
         }
       }
       return next;
     });
-  }, [activeRows]);
+  }, [activeRows, dirtyCins]);
 
   useEffect(() => {
     setAnchors(selectedIpo.anchorInvestors || []);
@@ -130,6 +131,7 @@ export const AdminTab2LiveOverride: React.FC<AdminTab2LiveOverrideProps> = ({
 
   const updateRowField = (ipo: IPORecord, field: keyof RowDraft, value: string) => {
     const key = ipo.company.cin.toUpperCase();
+    setDirtyCins((prev) => ({ ...prev, [key]: true }));
     setDrafts((prev) => {
       const cur = prev[key] || buildDraftFromIpo(ipo);
       const next = { ...cur, [field]: value };
@@ -251,7 +253,14 @@ export const AdminTab2LiveOverride: React.FC<AdminTab2LiveOverrideProps> = ({
         });
       }
 
-      await onSaveIPO(updated, diffs, `Live Subscription & GMP overridden for ${ipo.company.name}`);
+      const saved = await onSaveIPO(updated, diffs, `Live Subscription & GMP overridden for ${ipo.company.name}`);
+      if (saved) {
+        setDirtyCins((prev) => {
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        });
+      }
     } finally {
       setSavingCin(null);
     }

@@ -2,6 +2,8 @@ import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
 import { TrendingUp, ShieldAlert, Bell, Sparkles } from 'lucide-react';
+import { getIPOSlug } from '../../services/financialMathEngine';
+import { trackModelInteraction } from '../../services/telemetryTracker';
 
 const GmpTrackerTab = lazy(() =>
   import('./GmpTrackerTab').then((m) => ({ default: m.GmpTrackerTab }))
@@ -82,7 +84,16 @@ export const MarketSignalsHubTab: React.FC<MarketSignalsHubTabProps> = ({
   const { isDark } = useTheme();
   const [forcedIds, setForcedIds] = useState<Record<string, boolean>>({});
 
-  const jumpTo = (id: string) => {
+  const jumpTo = (
+    id: string,
+    modelType: 'GMP_TRACKER' | 'RHP_RISKS' | 'ANNOUNCEMENTS' | 'AI_RESEARCH'
+  ) => {
+    trackModelInteraction({
+      modelType,
+      ipoSlug: getIPOSlug(ipo),
+      ipoName: ipo.company.name,
+      action: 'sub_section_jump',
+    });
     setForcedIds((prev) => ({ ...prev, [id]: true }));
     requestAnimationFrame(() => {
       const el = document.getElementById(id);
@@ -120,7 +131,7 @@ export const MarketSignalsHubTab: React.FC<MarketSignalsHubTabProps> = ({
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
           <button
             type="button"
-            onClick={() => jumpTo('hub-gmp-tracker')}
+            onClick={() => jumpTo('hub-gmp-tracker', 'GMP_TRACKER')}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold transition cursor-pointer ${
               isDark
                 ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-emerald-500'
@@ -132,7 +143,7 @@ export const MarketSignalsHubTab: React.FC<MarketSignalsHubTabProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => jumpTo('hub-rhp-risks')}
+            onClick={() => jumpTo('hub-rhp-risks', 'RHP_RISKS')}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold transition cursor-pointer ${
               isDark
                 ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-rose-500'
@@ -144,7 +155,7 @@ export const MarketSignalsHubTab: React.FC<MarketSignalsHubTabProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => jumpTo('hub-filings-news')}
+            onClick={() => jumpTo('hub-filings-news', 'ANNOUNCEMENTS')}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold transition cursor-pointer ${
               isDark
                 ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-amber-500'
@@ -156,7 +167,7 @@ export const MarketSignalsHubTab: React.FC<MarketSignalsHubTabProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => jumpTo('hub-ai-desk')}
+            onClick={() => jumpTo('hub-ai-desk', 'AI_RESEARCH')}
             className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-semibold transition cursor-pointer ${
               isDark
                 ? 'bg-slate-800/80 border-slate-700 text-slate-200 hover:border-sky-500'

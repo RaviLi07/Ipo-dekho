@@ -5,6 +5,7 @@ import { IPORecord } from '../src/types/ipo.ts';
 import { AuditLogEntry, DEFAULT_COMPLIANCE_CONFIG, GlobalComplianceConfig, formatCurrentISTTimestamp } from '../src/types/admin.ts';
 import {
   AdminAnalyticsSummary,
+  AnalyzedIpoEntry,
   AssetDownloadType,
   DownloadLeaderboardEntry,
   FeatureEngagementCell,
@@ -265,19 +266,24 @@ export function evaluatePersistedAlertsAgainstRegistry(ipos: IPORecord[]): Persi
 const MAX_TELEMETRY_EVENTS = 5000;
 
 const MODEL_TYPE_LABELS: Record<string, string> = {
-  OVERVIEW: 'Overview & Issue Structure',
-  FINANCIALS: 'Ind AS Financial Statements (P&L / BS / CF)',
+  HOMEPAGE_WATCHBOARD: 'Homepage & Live Watchboard',
+  SCREENER_DIRECTORY: 'Screener Directory (NSE/BSE)',
+  OVERVIEW: 'Company Overview & Objects',
+  FINANCIALS: '3-Year Financials (Ind AS)',
   FINANCIALS_PL: 'P&L Statement Toggle',
   FINANCIALS_BS: 'Balance Sheet Toggle',
   FINANCIALS_CF: 'Cash Flow Statement Toggle',
-  RATIOS_DUPONT: 'Ratios & 3-Factor DuPont ROE',
-  VALUATION_DCF: 'DCF Model & Peer Valuation Multiples',
-  SUBSCRIPTION: 'Live Subscription & Anchor Book',
-  GMP_TRACKER: 'Grey Market Premium Tracker',
-  RHP_RISKS: 'RHP Risk Factors & Governance',
-  REVIEWS: 'Broker & Institutional Consensus',
-  AI_RESEARCH: 'AI Dossier & Q&A',
-  SENTIMENT_INDEX: 'IPO Dekho Sentiment Index Audit',
+  VALUATION_DUPONT: 'Valuation & DuPont Hub',
+  RATIOS_DUPONT: 'DuPont ROE & Ratios',
+  VALUATION_DCF: 'DCF Model & Peer Multiples',
+  SUBSCRIPTION: 'Institutional Demand & Anchors',
+  SIGNALS_RISKS_AI: 'GMP, Risks, News & AI Hub',
+  GMP_TRACKER: 'Unofficial GMP Tracker',
+  RHP_RISKS: 'RHP Risk Factors',
+  ANNOUNCEMENTS: 'Regulatory Filings & News',
+  REVIEWS: 'Expert Reviews & Blogs',
+  AI_RESEARCH: 'AI Equity Research Desk',
+  SENTIMENT_INDEX: 'Sentiment Index Audit',
   LISTED_PERFORMANCE: 'Post-Listing Performance',
 };
 
@@ -354,6 +360,31 @@ export function computeAdminAnalyticsSummary(
   >();
 
   const paywallIpoMap = new Map<string, PaywallIpoDemandEntry>();
+  const analyzedIpoMap = new Map<string, AnalyzedIpoEntry>();
+
+  const touchAnalyzedIpo = (
+    ev: TelemetryEventRecord,
+    opts: { views?: number; downloads?: number; dwellSec?: number }
+  ) => {
+    const slug = ev.ipoSlug?.trim();
+    if (!slug || slug === 'general-terminal' || slug === 'homepage') return;
+    const existing = analyzedIpoMap.get(slug);
+    if (existing) {
+      existing.views += opts.views || 0;
+      existing.downloads += opts.downloads || 0;
+      existing.totalDwellSec += opts.dwellSec || 0;
+      if (!existing.ipoName && ev.ipoName) existing.ipoName = ev.ipoName;
+    } else {
+      analyzedIpoMap.set(slug, {
+        ipoSlug: slug,
+        ipoName: ev.ipoName || slug,
+        views: opts.views || 0,
+        downloads: opts.downloads || 0,
+        totalDwellSec: opts.dwellSec || 0,
+        lastActivityIst: ev.timestampIst,
+      });
+    }
+  };
 
   const uniqueIpoSlugs = new Set<string>();
   let totalDownloads = 0;
@@ -368,10 +399,13 @@ export function computeAdminAnalyticsSummary(
   let excelCtaClicks = 0;
 
   for (const ev of events) {
-    if (ev.ipoSlug) uniqueIpoSlugs.add(ev.ipoSlug);
+    if (ev.ipoSlug && ev.ipoSlug !== 'homepage' && ev.ipoSlug !== 'general-terminal') {
+      uniqueIpoSlugs.add(ev.ipoSlug);
+    }
 
     if (ev.eventType === 'paywall_cta_click') {
       totalPaywallClicks += 1;
+      touchAnalyzedIpo(ev, { views: 1 });
       const tier = ev.tierSelected;
       if (tier === 'single_ipo_149') singleIpoClicks += 1;
       else if (tier === 'annual_pro_2999') annualProClicks += 1;
@@ -399,6 +433,7 @@ export function computeAdminAnalyticsSummary(
       const assetType: AssetDownloadType = ev.assetType || 'RHP';
       downloadsByType[assetType] = (downloadsByType[assetType] || 0) + 1;
       totalDownloads += 1;
+      touchAnalyzedIpo(ev, { downloads: 1 });
 
       const slug = ev.ipoSlug || 'unknown-ipo';
       const key = `${slug}::${assetType}`;
@@ -422,6 +457,10 @@ export function computeAdminAnalyticsSummary(
         totalDwellSec += dur;
         dwellEventCount += 1;
       }
+      touchAnalyzedIpo(ev, {
+        views: ev.action === 'tab_dwell' ? 0 : 1,
+        dwellSec: dur,
+      });
       const existing = modelMap.get(modelType);
       if (existing) {
         existing.interactions += 1;
@@ -473,14 +512,16 @@ export function computeAdminAnalyticsSummary(
 
   // Build feature engagement heatmap across all canonical analytical surfaces
   const canonicalModels = [
+    'HOMEPAGE_WATCHBOARD',
     'OVERVIEW',
     'FINANCIALS',
-    'RATIOS_DUPONT',
-    'VALUATION_DCF',
+    'VALUATION_DUPONT',
     'SUBSCRIPTION',
+    'SIGNALS_RISKS_AI',
+    'REVIEWS',
+    'SCREENER_DIRECTORY',
     'GMP_TRACKER',
     'RHP_RISKS',
-    'REVIEWS',
     'AI_RESEARCH',
     'SENTIMENT_INDEX',
   ];
@@ -523,6 +564,10 @@ export function computeAdminAnalyticsSummary(
     .sort((a, b) => b.totalClicks - a.totalClicks)
     .slice(0, 20);
 
+  const topAnalyzedIpos: AnalyzedIpoEntry[] = Array.from(analyzedIpoMap.values())
+    .sort((a, b) => b.views + b.downloads * 2 - (a.views + a.downloads * 2) || b.totalDwellSec - a.totalDwellSec)
+    .slice(0, 20);
+
   const estimatedIntentValueInr = singleIpoClicks * 149 + annualProClicks * 2999;
 
   return {
@@ -551,6 +596,7 @@ export function computeAdminAnalyticsSummary(
       estimatedIntentValueInr,
       topPaywallIpos,
     },
+    topAnalyzedIpos,
     downloadLeaderboard,
     engagementHeatmap,
     searchGapReport,

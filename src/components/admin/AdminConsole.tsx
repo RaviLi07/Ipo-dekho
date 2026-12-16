@@ -18,6 +18,7 @@ import {
   Radio,
   Wrench,
   PlusCircle,
+  Globe2,
 } from 'lucide-react';
 import { DataProvenanceTag, IPORecord } from '../../types/ipo';
 import {
@@ -27,6 +28,7 @@ import {
   canRoleIngestIPO,
   inferProvenanceTag,
 } from '../../types/admin';
+import { LivePrimaryMarketMeta } from '../../services/livePrimaryMarketFeed';
 import { useAdmin } from '../../context/AdminContext';
 import { AdminTab1Ingestion } from './AdminTab1Ingestion';
 import { AdminTab2LiveOverride } from './AdminTab2LiveOverride';
@@ -34,6 +36,7 @@ import { AdminTab3Lifecycle } from './AdminTab3Lifecycle';
 import { AdminTab4Financials } from './AdminTab4Financials';
 import { AdminTab5Compliance } from './AdminTab5Compliance';
 import { AdminTab6Analytics, AnalyticsWorkspaceView } from './AdminTab6Analytics';
+import { AdminLivePagesPanel } from './AdminLivePagesPanel';
 import { PublicCardPreviewDrawer } from './PublicCardPreviewDrawer';
 
 const UploadIPOModal = lazy(() =>
@@ -42,6 +45,8 @@ const UploadIPOModal = lazy(() =>
 
 interface AdminConsoleProps {
   allIPOs: IPORecord[];
+  publicIPOs: IPORecord[];
+  liveMeta: LivePrimaryMarketMeta | null;
   onUpdateIPO: (updated: IPORecord) => void;
   onAddIPO: (newIpo: IPORecord) => void;
   onReplaceAllIPOs: (nextList: IPORecord[]) => void;
@@ -53,11 +58,13 @@ interface AdminConsoleProps {
   onForceLiveSync: () => Promise<void>;
 }
 
-type PrimaryAdminSection = AnalyticsWorkspaceView | 'EMERGENCY_OVERRIDE';
+type PrimaryAdminSection = AnalyticsWorkspaceView | 'LIVE_PAGES' | 'EMERGENCY_OVERRIDE';
 type EmergencySubTab = 'INGESTION' | 'LIVE_OVERRIDE' | 'LIFECYCLE' | 'FINANCIALS' | 'COMPLIANCE';
 
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
   allIPOs,
+  publicIPOs,
+  liveMeta,
   onUpdateIPO,
   onAddIPO,
   onReplaceAllIPOs,
@@ -197,17 +204,34 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     }
   };
 
+  const handleJumpToHotfix = (cin: string) => {
+    setSelectedCin(cin);
+    setActiveSection('EMERGENCY_OVERRIDE');
+    setEmergencySubTab('LIVE_OVERRIDE');
+  };
+
+  const handleInspectFromAdmin = (ipo: IPORecord) => {
+    exitAdminConsole();
+    onInspectPublicIPO(ipo);
+  };
+
   const analyticsNavItems: Array<{
-    key: AnalyticsWorkspaceView;
+    key: AnalyticsWorkspaceView | 'LIVE_PAGES';
     label: string;
     desc: string;
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     {
       key: 'OVERVIEW',
-      label: 'Behavior & Funnel',
-      desc: 'Paywall CTAs & Heatmap',
+      label: 'Live & Behavior',
+      desc: 'Live data + Heatmaps',
       icon: Activity,
+    },
+    {
+      key: 'LIVE_PAGES',
+      label: `Live Page Data (${publicIPOs.length})`,
+      desc: 'Open, Upcoming & Listed',
+      icon: Globe2,
     },
     {
       key: 'DOWNLOADS',
@@ -356,11 +380,30 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
         {/* Right Primary Content Area */}
         <main className="min-w-0 space-y-5">
-          {activeSection !== 'EMERGENCY_OVERRIDE' ? (
+          {activeSection === 'LIVE_PAGES' ? (
+            <AdminLivePagesPanel
+              publicIPOs={publicIPOs}
+              allIPOs={allIPOs}
+              liveMeta={liveMeta}
+              lastLiveSyncAt={lastLiveSyncAt}
+              isSyncingLive={isSyncingLive}
+              onForceLiveSync={onForceLiveSync}
+              onInspectPublicIPO={handleInspectFromAdmin}
+              onJumpToHotfix={handleJumpToHotfix}
+              currencyUnit={currencyUnit}
+            />
+          ) : activeSection !== 'EMERGENCY_OVERRIDE' ? (
             <AdminTab6Analytics
               authToken={session.token}
               role={session.role}
               viewMode={activeSection}
+              publicIPOs={publicIPOs}
+              liveMeta={liveMeta}
+              isSyncingLive={isSyncingLive}
+              onForceLiveSync={onForceLiveSync}
+              onInspectPublicIPO={handleInspectFromAdmin}
+              onOpenLivePages={() => setActiveSection('LIVE_PAGES')}
+              onJumpToHotfix={handleJumpToHotfix}
               onOpenIngestModal={() => setIsUploadOpen(true)}
               onJumpToEmergencyOverride={() => setActiveSection('EMERGENCY_OVERRIDE')}
               onAuditAppended={(entry) => appendAuditEntries([entry])}

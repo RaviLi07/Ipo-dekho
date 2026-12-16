@@ -16,8 +16,14 @@ import {
   IndianRupee,
   Lock,
   TrendingUp,
+  Globe2,
+  ExternalLink,
+  Wrench,
+  Eye,
 } from 'lucide-react';
 import { AdminRole, AuditLogEntry, canRoleIngestIPO } from '../../types/admin';
+import { IPORecord } from '../../types/ipo';
+import { LivePrimaryMarketMeta } from '../../services/livePrimaryMarketFeed';
 import { AdminAnalyticsSummary, AssetDownloadType, TelemetryEventType } from '../../types/telemetry';
 
 export type AnalyticsWorkspaceView = 'OVERVIEW' | 'DOWNLOADS' | 'SEARCH_GAPS' | 'STREAM';
@@ -26,6 +32,13 @@ interface AdminTab6AnalyticsProps {
   authToken: string;
   role: AdminRole;
   viewMode: AnalyticsWorkspaceView;
+  publicIPOs: IPORecord[];
+  liveMeta: LivePrimaryMarketMeta | null;
+  isSyncingLive: boolean;
+  onForceLiveSync: () => Promise<void>;
+  onInspectPublicIPO: (ipo: IPORecord) => void;
+  onOpenLivePages: () => void;
+  onJumpToHotfix: (cin: string) => void;
   onOpenIngestModal: () => void;
   onJumpToEmergencyOverride?: () => void;
   onAuditAppended: (entry: AuditLogEntry) => void;
@@ -57,6 +70,13 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
   authToken,
   role,
   viewMode,
+  publicIPOs,
+  liveMeta,
+  isSyncingLive,
+  onForceLiveSync,
+  onInspectPublicIPO,
+  onOpenLivePages,
+  onJumpToHotfix,
   onOpenIngestModal,
   onAuditAppended,
   onNotify,
@@ -210,10 +230,30 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
     topPaywallIpos: [],
   };
 
+  const liveCounts = useMemo(() => {
+    const open: IPORecord[] = [];
+    const upcoming: IPORecord[] = [];
+    let closed = 0;
+    let listed = 0;
+    for (const item of publicIPOs) {
+      if (item.issue.status === 'OPEN') open.push(item);
+      else if (item.issue.status === 'UPCOMING') upcoming.push(item);
+      else if (item.issue.status === 'CLOSED' || item.issue.status === 'ALLOTMENT_OUT') closed += 1;
+      else if (item.issue.status === 'LISTED') listed += 1;
+    }
+    return {
+      open,
+      upcoming,
+      closed,
+      listed,
+      activeHighlight: [...open, ...upcoming].slice(0, 8),
+    };
+  }, [publicIPOs]);
+
   const viewTitles: Record<AnalyticsWorkspaceView, { title: string; subtitle: string }> = {
     OVERVIEW: {
-      title: 'User Behavior, Paywall Funnel & Engagement Intelligence',
-      subtitle: 'Real-time monetization intent (₹149 / ₹2,999 Pro), analytical dwell time & feature heatmaps',
+      title: 'Live Terminal Data & User Behavior Intelligence',
+      subtitle: 'Live NSE/BSE IPO watchboard status combined with real-time user behavior, dwell time & heatmaps',
     },
     DOWNLOADS: {
       title: 'High-Intent Asset Downloads & Document Demand',
@@ -225,7 +265,7 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
     },
     STREAM: {
       title: 'Real-Time User Telemetry Event Stream',
-      subtitle: 'Granular structured events: paywall_cta_click · download_asset · model_interaction · search_and_filter',
+      subtitle: 'Granular structured events: model_interaction · download_asset · search_and_filter · paywall_cta_click',
     },
   };
 
@@ -371,91 +411,199 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
         </div>
       </div>
 
-      {/* VIEW 1: OVERVIEW (Paywall Conversion Funnel + Feature Engagement Heatmap) */}
+      {/* VIEW 1: OVERVIEW (Live Page Data Snapshot + User Behavior & Heatmap) */}
       {viewMode === 'OVERVIEW' && (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-          {/* Monetization & Paywall Intent Funnel */}
-          <div className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden flex flex-col">
-            <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+        <div className="space-y-5">
+          {/* Live Public Terminal Data Strip */}
+          <div className="bg-[#111827] border border-emerald-500/30 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
-                  <IndianRupee className="h-4 w-4 text-amber-400" />
-                  Paywall CTA &amp; Monetization Intent Funnel
+                  <Globe2 className="h-4 w-4 text-emerald-400" />
+                  Live Public Terminal Data Snapshot ({publicIPOs.length} Published IPOs)
                 </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Tracks clicks on ₹149 Single IPO Pass, ₹2,999/yr Pro &amp; .xlsx Model downloads
+                <p className="text-[11px] text-slate-400 mt-0.5 font-mono">
+                  Open {liveCounts.open.length} · Upcoming {liveCounts.upcoming.length} · Closed/Allotment {liveCounts.closed} · Listed {liveCounts.listed}
+                  {liveMeta
+                    ? ` · Exchange Feed: ${liveMeta.calendarRowsFetched} calendar / ${liveMeta.subscriptionRowsFetched} sub / ${liveMeta.gmpRowsFetched} GMP`
+                    : ''}
                 </p>
               </div>
-              <span className="text-xs font-mono font-bold text-amber-300 px-2 py-0.5 rounded bg-amber-950/60 border border-amber-700/60 tabular-nums">
-                ₹{paywall.estimatedIntentValueInr.toLocaleString('en-IN')} Pipeline
-              </span>
-            </div>
-
-            {/* Tier Split Cards */}
-            <div className="p-4 grid grid-cols-3 gap-2.5 border-b border-slate-800">
-              <div className="rounded-lg bg-[#0B0F19] border border-slate-800 p-3">
-                <div className="text-[10px] font-mono uppercase text-rose-400">Single IPO (₹149)</div>
-                <div className="text-lg font-mono font-bold text-white tabular-nums mt-1">
-                  {paywall.singleIpoClicks}
-                </div>
-                <div className="text-[10px] font-mono text-slate-400">
-                  ₹{(paywall.singleIpoClicks * 149).toLocaleString('en-IN')} intent
-                </div>
-              </div>
-              <div className="rounded-lg bg-[#0B0F19] border border-slate-800 p-3">
-                <div className="text-[10px] font-mono uppercase text-amber-400">Annual Pro (₹2,999)</div>
-                <div className="text-lg font-mono font-bold text-white tabular-nums mt-1">
-                  {paywall.annualProClicks}
-                </div>
-                <div className="text-[10px] font-mono text-slate-400">
-                  ₹{(paywall.annualProClicks * 2999).toLocaleString('en-IN')} intent
-                </div>
-              </div>
-              <div className="rounded-lg bg-[#0B0F19] border border-slate-800 p-3">
-                <div className="text-[10px] font-mono uppercase text-emerald-400">.xlsx Model CTA</div>
-                <div className="text-lg font-mono font-bold text-white tabular-nums mt-1">
-                  {paywall.excelCtaClicks}
-                </div>
-                <div className="text-[10px] font-mono text-slate-400">High-intent exports</div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isSyncingLive}
+                  onClick={() => void onForceLiveSync()}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-mono text-emerald-300 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-55"
+                >
+                  <RefreshCw className={`h-3 w-3 ${isSyncingLive ? 'animate-spin' : ''}`} />
+                  <span>{isSyncingLive ? 'Syncing...' : 'Sync Live Feeds'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenLivePages}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-mono font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Globe2 className="h-3 w-3" />
+                  <span>Inspect All {publicIPOs.length} Live Issues</span>
+                </button>
               </div>
             </div>
 
-            {/* Top IPOs Driving Paywall Clicks */}
-            <div className="overflow-x-auto flex-1">
-              {paywall.topPaywallIpos.length === 0 ? (
-                <div className="p-8 text-center text-xs text-slate-400 space-y-1.5">
-                  <TrendingUp className="h-6 w-6 mx-auto text-slate-600" />
-                  <p className="font-semibold text-slate-300">No paywall CTA clicks logged in this window yet</p>
-                  <p className="text-[11px] text-slate-500">
-                    When investors click “Unlock This IPO Model — ₹149”, “Get Annual Terminal Pro — ₹2,999/yr”, or “Download .xlsx Model” on any IPO detail page, demand ranks here instantly.
-                  </p>
-                </div>
-              ) : (
-                <table className="w-full text-xs text-left">
+            {liveCounts.activeHighlight.length > 0 && (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left border-collapse">
                   <thead className="bg-[#0B0F19] text-[10px] font-mono uppercase tracking-wider text-slate-400 border-b border-slate-800">
                     <tr>
-                      <th className="py-2 px-3">Issuer Driving Intent</th>
-                      <th className="py-2 px-2 text-right">₹149</th>
-                      <th className="py-2 px-2 text-right">Pro ₹2,999</th>
-                      <th className="py-2 px-2 text-right">.xlsx</th>
-                      <th className="py-2 px-3 text-right">Total</th>
+                      <th className="py-2 px-4">Active Live Issue on Public Page</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-3 text-right">Price Band</th>
+                      <th className="py-2 px-3 text-right">Live GMP</th>
+                      <th className="py-2 px-3 text-right">Total Sub</th>
+                      <th className="py-2 px-4 text-right">Quick Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
-                    {paywall.topPaywallIpos.map((row) => (
-                      <tr key={row.ipoSlug} className="hover:bg-slate-800/40">
-                        <td className="py-2.5 px-3 font-sans font-semibold text-slate-100">{row.ipoName}</td>
-                        <td className="py-2.5 px-2 text-right text-rose-300">{row.singleIpoClicks}</td>
-                        <td className="py-2.5 px-2 text-right text-amber-300">{row.annualProClicks}</td>
-                        <td className="py-2.5 px-2 text-right text-emerald-300">{row.excelCtaClicks}</td>
-                        <td className="py-2.5 px-3 text-right font-bold text-white">{row.totalClicks}</td>
-                      </tr>
-                    ))}
+                    {liveCounts.activeHighlight.map((ipo) => {
+                      const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh <= 0;
+                      const gmp = ipo.gmpQuotes[0]?.gmp ?? 0;
+                      const gmpPct =
+                        !isTba && ipo.issue.priceBandHigh > 0 ? (gmp / ipo.issue.priceBandHigh) * 100 : null;
+                      const totalSub =
+                        ipo.subscriptions.find(
+                          (s) =>
+                            s.category.toLowerCase().includes('overall') ||
+                            s.category.toLowerCase().includes('total')
+                        )?.multiplier || 0;
+
+                      return (
+                        <tr key={ipo.company.cin} className="hover:bg-slate-800/35">
+                          <td className="py-2 px-4 font-sans font-semibold text-slate-100">
+                            {ipo.company.name}
+                            <span className="ml-2 text-[10px] font-mono font-normal text-slate-400">
+                              {ipo.issue.boardType === 'SME' || /sme|emerge/i.test(ipo.issue.exchange)
+                                ? 'SME'
+                                : 'Mainboard'}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3">
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                                ipo.issue.status === 'OPEN'
+                                  ? 'bg-emerald-950/70 border-emerald-700 text-emerald-300'
+                                  : 'bg-amber-950/70 border-amber-700 text-amber-300'
+                              }`}
+                            >
+                              {ipo.issue.status}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-right text-slate-200">
+                            {isTba ? 'TBA' : `₹${ipo.issue.priceBandLow}–₹${ipo.issue.priceBandHigh}`}
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            {ipo.gmpQuotes[0] ? (
+                              <span className={gmp >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                                {gmp > 0 ? `+₹${gmp}` : gmp < 0 ? `-₹${Math.abs(gmp)}` : '₹0'}
+                                {gmpPct !== null ? ` (${gmp > 0 ? '+' : ''}${gmpPct.toFixed(1)}%)` : ''}
+                              </span>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            {totalSub > 0 ? (
+                              <span className="text-emerald-300 font-bold">{totalSub.toFixed(2)}x</span>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-4 text-right whitespace-nowrap font-sans">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => onInspectPublicIPO(ipo)}
+                                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-emerald-950/80 border border-slate-700 text-[10px] text-slate-200 hover:text-emerald-300 inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <ExternalLink className="h-2.5 w-2.5" />
+                                View
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onJumpToHotfix(ipo.company.cin)}
+                                className="px-2 py-0.5 rounded bg-amber-950/50 hover:bg-amber-900/70 border border-amber-700/50 text-[10px] text-amber-300 inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Wrench className="h-2.5 w-2.5" />
+                                Hotfix
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
-              )}
-            </div>
+              </div>
+            )}
           </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            {/* Most Viewed & Analyzed Live IPOs */}
+            <div className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+              <div className="p-4 border-b border-slate-800 flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-white flex items-center gap-2">
+                    <Eye className="h-4 w-4 text-emerald-400" />
+                    Most Viewed &amp; Analyzed Live IPOs
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Real user page opens, analytical dwell time &amp; document exports across live pages
+                  </p>
+                </div>
+                {paywall.totalPaywallClicks > 0 && (
+                  <span className="text-[10.5px] font-mono font-bold text-amber-300 px-2 py-0.5 rounded bg-amber-950/60 border border-amber-700/60 tabular-nums">
+                    <IndianRupee className="h-3 w-3 inline mr-0.5" />
+                    {paywall.estimatedIntentValueInr.toLocaleString('en-IN')} CTA Intent
+                  </span>
+                )}
+              </div>
+
+              <div className="overflow-x-auto flex-1">
+                {(summary?.topAnalyzedIpos || []).length === 0 ? (
+                  <div className="p-8 text-center text-xs text-slate-400 space-y-1.5">
+                    <TrendingUp className="h-6 w-6 mx-auto text-slate-600" />
+                    <p className="font-semibold text-slate-300">No individual IPO page visits recorded in this window</p>
+                    <p className="text-[11px] text-slate-500">
+                      Open any IPO from the public Watchboard or Hero Search and browse Financials, DuPont, or GMP tabs to capture live behavior here.
+                    </p>
+                  </div>
+                ) : (
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-[#0B0F19] text-[10px] font-mono uppercase tracking-wider text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2 px-4">Issuer</th>
+                        <th className="py-2 px-3 text-right">Tab Opens</th>
+                        <th className="py-2 px-3 text-right">Downloads</th>
+                        <th className="py-2 px-3 text-right">Dwell Time</th>
+                        <th className="py-2 px-4 text-right">Last Activity</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
+                      {(summary?.topAnalyzedIpos || []).map((row) => (
+                        <tr key={row.ipoSlug} className="hover:bg-slate-800/40">
+                          <td className="py-2.5 px-4 font-sans font-semibold text-slate-100">{row.ipoName}</td>
+                          <td className="py-2.5 px-3 text-right text-sky-300 font-bold">{row.views}</td>
+                          <td className="py-2.5 px-3 text-right text-emerald-300">{row.downloads}</td>
+                          <td className="py-2.5 px-3 text-right text-slate-200">{formatDuration(row.totalDwellSec)}</td>
+                          <td className="py-2.5 px-4 text-right text-[10.5px] text-slate-400 whitespace-nowrap">
+                            {row.lastActivityIst}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
 
           {/* Feature Engagement Heatmap */}
           <div className="bg-[#111827] border border-slate-800 rounded-xl overflow-hidden flex flex-col">
@@ -525,6 +673,7 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
                 );
               })}
             </div>
+          </div>
           </div>
         </div>
       )}
