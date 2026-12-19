@@ -16,7 +16,17 @@ export interface ISTClockSnapshot {
   hour: number; // 0-23
   minute: number; // 0-59
   totalMinutes: number; // 0-1439
+  dayOfWeek: number; // 0=Sun..6=Sat in Asia/Kolkata
+  dayName: string; // e.g. "Saturday"
   formattedTime: string; // e.g. "07:45 PM IST"
+}
+
+export interface IndianMarketSessionStatus {
+  isOpen: boolean;
+  isWeekend: boolean;
+  dayName: string;
+  label: string;
+  reason: string;
 }
 
 // Official SEBI / NSE / BSE IST market schedule thresholds (in minutes from 00:00 IST)
@@ -69,6 +79,21 @@ export function getCurrentISTClock(referenceDate: Date = new Date()): ISTClockSn
   const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   const totalMinutes = hour * 60 + minute;
 
+  const dayName = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    weekday: 'long',
+  }).format(referenceDate);
+  const weekdayMap: Record<string, number> = {
+    Sunday: 0,
+    Monday: 1,
+    Tuesday: 2,
+    Wednesday: 3,
+    Thursday: 4,
+    Friday: 5,
+    Saturday: 6,
+  };
+  const dayOfWeek = weekdayMap[dayName] ?? 0;
+
   const formattedTime =
     referenceDate.toLocaleTimeString('en-IN', {
       timeZone: 'Asia/Kolkata',
@@ -77,7 +102,51 @@ export function getCurrentISTClock(referenceDate: Date = new Date()): ISTClockSn
       hour12: true,
     }) + ' IST';
 
-  return { dateStr, hour, minute, totalMinutes, formattedTime };
+  return { dateStr, hour, minute, totalMinutes, dayOfWeek, dayName, formattedTime };
+}
+
+/**
+ * Detects weekends (Saturday/Sunday) and outside NSE/BSE IST market hours (09:15 AM – 05:00 PM IST).
+ */
+export function getIndianMarketSessionStatus(referenceDate: Date = new Date()): IndianMarketSessionStatus {
+  const ist = getCurrentISTClock(referenceDate);
+  const isWeekend = ist.dayOfWeek === 0 || ist.dayOfWeek === 6;
+  if (isWeekend) {
+    return {
+      isOpen: false,
+      isWeekend: true,
+      dayName: ist.dayName,
+      label: 'Market Closed (Weekend)',
+      reason: `${ist.dayName} — NSE/BSE equity & IPO bidding sessions are closed on weekends.`,
+    };
+  }
+  const equityOpenMins = 9 * 60 + 15; // 09:15 AM IST
+  const ipoCloseMins = 17 * 60; // 05:00 PM IST
+  if (ist.totalMinutes < equityOpenMins) {
+    return {
+      isOpen: false,
+      isWeekend: false,
+      dayName: ist.dayName,
+      label: 'Pre-Market (Closed)',
+      reason: `Outside market hours (${ist.formattedTime}). NSE/BSE opens at 09:15 AM IST; IPO bidding at 10:00 AM IST.`,
+    };
+  }
+  if (ist.totalMinutes > ipoCloseMins) {
+    return {
+      isOpen: false,
+      isWeekend: false,
+      dayName: ist.dayName,
+      label: 'After-Hours (Closed)',
+      reason: `Outside market hours (${ist.formattedTime}). Regular trading & IPO bidding closed at 05:00 PM IST.`,
+    };
+  }
+  return {
+    isOpen: true,
+    isWeekend: false,
+    dayName: ist.dayName,
+    label: 'Market Open',
+    reason: `Live NSE/BSE trading & ASBA bidding window active (${ist.formattedTime}).`,
+  };
 }
 
 function formatRemainingHoursMinutes(remainingMinutes: number): string {

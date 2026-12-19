@@ -84,9 +84,15 @@ function AppContent() {
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string>('');
   const [liveMeta, setLiveMeta] = useState<LivePrimaryMarketMeta | null>(null);
   const [isSyncingLive, setIsSyncingLive] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncRetryCount, setSyncRetryCount] = useState<number>(0);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
   const [liveDeltaMap, setLiveDeltaMap] = useState<Record<string, LiveCellDelta>>({});
   const sseConnectedRef = useRef<boolean>(false);
+  const syncInFlightRef = useRef<boolean>(false);
+  const activeSyncAbortRef = useRef<AbortController | null>(null);
+  const activeSyncIdRef = useRef<number>(0);
   const [activeTab, setActiveTab] = useState<
     | 'OVERVIEW'
     | 'REVIEWS'
@@ -211,6 +217,25 @@ function AppContent() {
       ipoCin: ipo.company.cin,
       assetType: 'ANCHOR_LIST',
     });
+  };
+
+  const handleQuickPdfDownload = async (ipo: IPORecord) => {
+    if (isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      const { downloadIPOResearchPDF } = await import('./services/pdfExport');
+      downloadIPOResearchPDF(ipo);
+      trackDownloadAsset({
+        ipoSlug: getIPOSlug(ipo),
+        ipoName: ipo.company.name,
+        ipoCin: ipo.company.cin,
+        assetType: 'RHP',
+      });
+    } catch (err) {
+      console.error('Quick PDF export failed:', err);
+    } finally {
+      setIsExportingPdf(false);
+    }
   };
 
   const handleQuickExcelDownload = async (ipo: IPORecord) => {
@@ -369,39 +394,71 @@ function AppContent() {
     return () => clearInterval(interval);
   }, []);
 
-  // Fetch full live-synced IPO registry (upcoming/open NSE/BSE issues + live subscriptions + live GMP + listed prices)
+  // Fetch full live-synced IPO registry with 12s AbortController timeout, overlap protection, and guaranteed cleanup
   const fetchLiveRegistry = useCallback(
-    async (forceRefresh = false, signal?: AbortSignal) => {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    async (forceRefresh = false, parentSignal?: AbortSignal) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setSyncError('Offline — showing cached data.');
+        return;
+      }
+      // Avoid overlapping Auto Sync ticks; manual forceRefresh skips only if a manual refresh is literally finishing
+      if (syncInFlightRef.current) {
+        if (!forceRefresh) return;
+        activeSyncAbortRef.current?.abort();
+      }
+
+      const syncId = ++activeSyncIdRef.current;
+      const reqController = new AbortController();
+      activeSyncAbortRef.current = reqController;
+      syncInFlightRef.current = true;
       setIsSyncingLive(true);
+
+      const onParentAbort = () => reqController.abort();
+      parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+
+      const timeoutMs = 12_000;
+      const timeoutHandle = window.setTimeout(() => {
+        reqController.abort(new DOMException('Live sync timed out after 12s', 'TimeoutError'));
+      }, timeoutMs);
+
       const url = forceRefresh ? '/api/v1/ipo/full?refresh=1' : '/api/v1/ipo/full';
 
-      const attemptFetch = async (): Promise<Response> => {
-        return fetch(url, { signal, cache: 'no-store' });
-      };
-
       try {
-        let res: Response;
-        try {
-          res = await attemptFetch();
-        } catch {
-          if (signal?.aborted) return;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          if (signal?.aborted) return;
-          res = await attemptFetch();
+        const res = await fetch(url, { signal: reqController.signal, cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} from /api/v1/ipo/full`);
+        }
+        const payload = await res.json();
+        if (parentSignal?.aborted || activeSyncIdRef.current !== syncId) return;
+        if (!payload?.success || !Array.isArray(payload.data) || payload.data.length === 0) {
+          throw new Error('Server returned an empty IPO payload');
         }
 
-        if (!res.ok) return;
-        const payload = await res.json();
-        if (signal?.aborted) return;
-        if (!payload?.success || !Array.isArray(payload.data) || payload.data.length === 0) return;
-
         applyRemoteRegistry(payload.data, payload.syncedAt, payload.liveMeta);
-      } catch (err) {
-        if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
-        console.warn('Live NSE/BSE IPO registry sync temporarily unavailable; using cached data.');
+        setSyncError(
+          Array.isArray(payload.syncErrors) && payload.syncErrors.length > 0
+            ? payload.syncErrors[0]
+            : null
+        );
+        setSyncRetryCount(0);
+      } catch (err: any) {
+        if (parentSignal?.aborted || activeSyncIdRef.current !== syncId) return;
+        const isTimeout = err?.name === 'TimeoutError' || /timed out/i.test(String(err?.message || ''));
+        const isAbort = err?.name === 'AbortError';
+        if (isAbort && !isTimeout) return;
+
+        const message = isTimeout
+          ? 'Sync timed out (12s) — showing last cached update'
+          : err?.message || 'Live feed temporarily unavailable';
+        console.warn('[AutoSync] Fetch failed:', message);
+        setSyncError(message);
+        setSyncRetryCount((c) => c + 1);
       } finally {
-        if (!signal?.aborted) {
+        window.clearTimeout(timeoutHandle);
+        parentSignal?.removeEventListener('abort', onParentAbort);
+        if (activeSyncIdRef.current === syncId) {
+          syncInFlightRef.current = false;
+          activeSyncAbortRef.current = null;
           setIsSyncingLive(false);
         }
       }
@@ -409,7 +466,7 @@ function AppContent() {
     [applyRemoteRegistry]
   );
 
-  // Real-time SSE push stream + 30s resilient polling fallback + instant refresh on tab return
+  // Real-time SSE push stream + 30s Auto Sync interval (skips overlaps; pauses fast polling when market is closed)
   React.useEffect(() => {
     const controller = new AbortController();
     void fetchLiveRegistry(false, controller.signal);
@@ -424,6 +481,8 @@ function AppContent() {
             if (payload?.success && Array.isArray(payload.data)) {
               sseConnectedRef.current = true;
               applyRemoteRegistry(payload.data, payload.syncedAt, payload.liveMeta);
+              setSyncError(null);
+              setSyncRetryCount(0);
             }
           } catch {
             // Ignore malformed SSE event
@@ -433,7 +492,6 @@ function AppContent() {
         eventSource.addEventListener('update', handleStreamPayload as EventListener);
         eventSource.onerror = () => {
           sseConnectedRef.current = false;
-          // Close cleanly on proxy drop to prevent noisy browser reconnect error loops; 5-minute cached fetch covers updates
           if (eventSource && eventSource.readyState === EventSource.CLOSED) {
             eventSource.close();
           }
@@ -443,16 +501,17 @@ function AppContent() {
       }
     }
 
+    // 30-second Auto Sync tick: skips when already in flight, tab hidden, or SSE already delivering fresh updates
     const liveInterval = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      // Rely on SSE push stream; only use 5-minute server-cached backstop when SSE is disconnected
+      if (syncInFlightRef.current) return;
       if (!sseConnectedRef.current) {
         void fetchLiveRegistry(false, controller.signal);
       }
-    }, 300_000);
+    }, 30_000);
 
     const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && !document.hidden) {
+      if (typeof document !== 'undefined' && !document.hidden && !syncInFlightRef.current) {
         void fetchLiveRegistry(false, controller.signal);
       }
     };
@@ -460,6 +519,9 @@ function AppContent() {
 
     return () => {
       controller.abort();
+      activeSyncAbortRef.current?.abort();
+      syncInFlightRef.current = false;
+      setIsSyncingLive(false);
       if (eventSource) eventSource.close();
       sseConnectedRef.current = false;
       clearInterval(liveInterval);
@@ -691,6 +753,8 @@ function AppContent() {
             unitLabel={unitLabel}
             lastLiveSyncAt={lastLiveSyncAt}
             isSyncingLive={isSyncingLive}
+            syncError={syncError}
+            syncRetryCount={syncRetryCount}
             nowTick={nowTick}
             liveDeltaMap={liveDeltaMap}
             onRefreshLive={() => fetchLiveRegistry(true)}
@@ -986,6 +1050,21 @@ function AppContent() {
                     <span>Anchor CSV ({selectedIPO.anchorInvestors.length})</span>
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => void handleQuickPdfDownload(selectedIPO)}
+                  disabled={isExportingPdf}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10.5px] font-semibold transition cursor-pointer disabled:opacity-60 ${
+                    isDark
+                      ? 'bg-rose-950/60 border-rose-700/60 text-rose-300 hover:bg-rose-900/60'
+                      : 'bg-rose-50 border-rose-300 text-rose-800 hover:bg-rose-100'
+                  }`}
+                  title="Download one-click PDF research summary for this IPO"
+                >
+                  <FileText className="h-3 w-3 text-rose-500" />
+                  <span>{isExportingPdf ? 'Building PDF...' : 'PDF Summary'}</span>
+                </button>
 
                 <button
                   type="button"

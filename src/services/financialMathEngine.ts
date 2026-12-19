@@ -160,11 +160,22 @@ export function formatGmpContextLabel(status: IPOStatus, rawLastUpdated?: string
   const cleaned = (rawLastUpdated || '')
     .replace(/^Live\s*•\s*/i, '')
     .replace(/\(Band TBA\)/gi, '')
+    .replace(/[✅❌]/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
+  if (/^IST$/i.test(cleaned)) {
+    return status === 'OPEN' ? 'Live Bidding Session' : 'Pre-Open Feed';
+  }
   if (status === 'UPCOMING' && isPriceBandTba) {
     return 'Indicative Pre-Band GMP';
   }
   return cleaned || (status === 'OPEN' ? 'Live Bidding Session' : 'Pre-Open Unofficial Quote');
+}
+
+export function isGmpQuoteAvailable(quote?: { status?: string; isAvailable?: boolean; gmp?: number } | null): boolean {
+  if (!quote) return false;
+  if (quote.status === 'UNAVAILABLE' || quote.isAvailable === false) return false;
+  return typeof quote.gmp === 'number' && Number.isFinite(quote.gmp);
 }
 
 /**

@@ -19,13 +19,15 @@ import {
   Sparkles,
   Zap,
   Loader2,
+  AlertTriangle,
 } from 'lucide-react';
-import { getCurrentISTClock, getLiveCountdownLabel } from '../services/ipoLifecycleEngine';
+import { getCurrentISTClock, getIndianMarketSessionStatus, getLiveCountdownLabel } from '../services/ipoLifecycleEngine';
 import {
   formatBrlmDisplay,
   formatGmpContextLabel,
   formatIndianCurrency,
   getValuationMultipleSummary,
+  isGmpQuoteAvailable,
 } from '../services/financialMathEngine';
 import { SentimentIndexPopover } from './SentimentIndexPopover';
 import { trackModelInteraction, trackSearchAndFilter } from '../services/telemetryTracker';
@@ -40,6 +42,8 @@ interface HomePageProps {
   unitLabel: string;
   lastLiveSyncAt?: string;
   isSyncingLive?: boolean;
+  syncError?: string | null;
+  syncRetryCount?: number;
   nowTick?: number;
   liveDeltaMap?: Record<string, LiveCellDelta>;
   onRefreshLive?: () => void;
@@ -85,6 +89,8 @@ export const HomePage: React.FC<HomePageProps> = ({
   unitLabel,
   lastLiveSyncAt,
   isSyncingLive,
+  syncError = null,
+  syncRetryCount = 0,
   nowTick,
   liveDeltaMap = {},
   onRefreshLive,
@@ -93,6 +99,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   const { openAlertModal, getAlertsForCin } = usePriceAlerts();
   const nowDate = nowTick ? new Date(nowTick) : new Date();
   const istClock = getCurrentISTClock(nowDate);
+  const marketSession = getIndianMarketSessionStatus(nowDate);
   const lastBoardSearchLogRef = useRef<string>('');
 
   // Primary View Switcher: Live IPO Board (ipopremium.in layout), Screener Directory, or IPO Dossier Cards
@@ -878,12 +885,22 @@ export const HomePage: React.FC<HomePageProps> = ({
 
         <div
           className={`flex items-center gap-2 text-xs font-mono ${isDark ? 'text-slate-300/80' : 'text-[#384358]'}`}
-          title="Statuses transition automatically per official SEBI/NSE/BSE IST market hours: 10:00 AM IST open/listing & 5:00 PM IST bidding close, with 30-second live primary & secondary market sync."
+          title={
+            marketSession.isOpen
+              ? 'Statuses transition automatically per official SEBI/NSE/BSE IST market hours: 9:15 AM–5:00 PM IST, with 30-second live primary & secondary market sync.'
+              : marketSession.reason
+          }
         >
-          <Clock className="h-3.5 w-3.5 text-[#FFA586]" />
+          <Clock className={`h-3.5 w-3.5 ${marketSession.isOpen ? 'text-[#FFA586]' : 'text-amber-500'}`} />
           <span>
             IST {istClock.dateStr} • {istClock.formattedTime} —{' '}
-            <span className={`font-bold ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>AUTO-SYNC 30s</span>
+            {marketSession.isOpen ? (
+              <span className={`font-bold ${isDark ? 'text-[#FFA586]' : 'text-[#B51A2B]'}`}>AUTO-SYNC 30s</span>
+            ) : (
+              <span className={`font-bold ${isDark ? 'text-amber-300' : 'text-amber-700'}`}>
+                {marketSession.label.toUpperCase()}
+              </span>
+            )}
           </span>
         </div>
       </div>
@@ -904,18 +921,61 @@ export const HomePage: React.FC<HomePageProps> = ({
                   Upcoming, Live and Past IPOs, Live GMP, Subscription &amp; Allotment Tracker
                 </h2>
               </div>
-              <div className="flex items-center gap-2.5">
-                {lastLiveSyncAt && (
-                  <span className={`text-[11px] font-mono ${isDark ? 'text-emerald-400/90' : 'text-emerald-700'}`}>
-                    Synced{' '}
-                    {new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
-                      timeZone: 'Asia/Kolkata',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                      hour12: true,
-                    })}{' '}
-                    IST
+              <div className="flex flex-wrap items-center gap-2">
+                {syncError && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono ${
+                      isDark
+                        ? 'bg-rose-950/70 border-rose-800 text-rose-300'
+                        : 'bg-rose-50 border-rose-200 text-rose-700'
+                    }`}
+                    title={syncError}
+                  >
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    <span className="truncate max-w-[200px]">
+                      Sync failed{syncRetryCount > 0 ? ` (Retry #${syncRetryCount})` : ''}
+                    </span>
+                  </span>
+                )}
+                {lastLiveSyncAt && (() => {
+                  const syncedTimeStr = `${new Date(lastLiveSyncAt).toLocaleTimeString('en-IN', {
+                    timeZone: 'Asia/Kolkata',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                    hour12: true,
+                  })} IST`;
+                  return !marketSession.isOpen ? (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono ${
+                        isDark
+                          ? 'bg-amber-950/60 border-amber-800/80 text-amber-300'
+                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                      }`}
+                      title={marketSession.reason}
+                    >
+                      <Clock className="h-3 w-3 shrink-0" />
+                      <span>
+                        Market Closed — showing last update from {syncedTimeStr}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className={`text-[11px] font-mono ${isDark ? 'text-emerald-400/90' : 'text-emerald-700'}`}>
+                      Synced {syncedTimeStr}
+                    </span>
+                  );
+                })()}
+                {!lastLiveSyncAt && !marketSession.isOpen && (
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono ${
+                      isDark
+                        ? 'bg-amber-950/60 border-amber-800/80 text-amber-300'
+                        : 'bg-amber-50 border-amber-200 text-amber-800'
+                    }`}
+                    title={marketSession.reason}
+                  >
+                    <Clock className="h-3 w-3 shrink-0" />
+                    <span>{marketSession.label}</span>
                   </span>
                 )}
                 {onRefreshLive && (
@@ -932,13 +992,25 @@ export const HomePage: React.FC<HomePageProps> = ({
                     }}
                     disabled={isSyncingLive}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition ${
-                      isDark
+                      syncError && !isSyncingLive
+                        ? isDark
+                          ? 'bg-rose-950/70 border-rose-700 text-rose-200 hover:bg-rose-900/70'
+                          : 'bg-rose-50 border-rose-300 text-rose-700 hover:bg-rose-100'
+                        : isDark
                         ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-60'
                         : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 disabled:opacity-60 shadow-2xs'
                     }`}
                   >
-                    <RefreshCw className={`h-3 w-3 ${isSyncingLive ? 'animate-spin text-blue-500' : 'text-emerald-500'}`} />
-                    <span>{isSyncingLive ? 'Syncing...' : 'Refresh Live'}</span>
+                    <RefreshCw
+                      className={`h-3 w-3 ${
+                        isSyncingLive
+                          ? 'animate-spin text-blue-500'
+                          : syncError
+                          ? 'text-rose-500'
+                          : 'text-emerald-500'
+                      }`}
+                    />
+                    <span>{isSyncingLive ? 'Syncing...' : syncError ? 'Retry Sync' : 'Refresh Live'}</span>
                   </button>
                 )}
               </div>
@@ -1082,8 +1154,11 @@ export const HomePage: React.FC<HomePageProps> = ({
                   const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh === 0;
                   const primaryGmpQuote = ipo.gmpQuotes[0];
                   const latestGmp = primaryGmpQuote?.gmp ?? 0;
-                  const hasLiveGmpQuote = Boolean(primaryGmpQuote);
-                  const gmpPct = !isTba && ipo.issue.priceBandHigh > 0 ? (latestGmp / ipo.issue.priceBandHigh) * 100 : null;
+                  const hasLiveGmpQuote = isGmpQuoteAvailable(primaryGmpQuote);
+                  const gmpPct =
+                    hasLiveGmpQuote && !isTba && ipo.issue.priceBandHigh > 0
+                      ? (latestGmp / ipo.issue.priceBandHigh) * 100
+                      : null;
                   const overallSub =
                     ipo.subscriptions.find(
                       (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
@@ -1173,6 +1248,39 @@ export const HomePage: React.FC<HomePageProps> = ({
                               CLOSED
                             </span>
                           )}
+                          {ipo.issue.hasAnchorBook !== undefined && (
+                            <span
+                              className={`inline-block text-[10px] font-mono font-medium px-1.5 py-0.5 rounded border ${
+                                ipo.issue.hasAnchorBook
+                                  ? isDark
+                                    ? 'bg-emerald-950/50 border-emerald-800/70 text-emerald-300'
+                                    : 'bg-emerald-50/80 border-emerald-200 text-emerald-700'
+                                  : isDark
+                                  ? 'bg-slate-800/80 border-slate-700 text-slate-400'
+                                  : 'bg-slate-100 border-slate-200 text-slate-500'
+                              }`}
+                              title={
+                                ipo.issue.hasAnchorBook
+                                  ? 'Anchor investor book allocated'
+                                  : 'No anchor investor tranche disclosed'
+                              }
+                            >
+                              {ipo.issue.hasAnchorBook ? 'Anchor' : 'No Anchor'}
+                            </span>
+                          )}
+                          {ipo.issue.syncError && (
+                            <span
+                              className={`inline-flex items-center gap-0.5 text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded border ${
+                                isDark
+                                  ? 'bg-rose-950/70 border-rose-800 text-rose-300'
+                                  : 'bg-rose-50 border-rose-200 text-rose-700'
+                              }`}
+                              title={`Isolated feed error: ${ipo.issue.syncError}`}
+                            >
+                              <AlertTriangle className="h-2.5 w-2.5" />
+                              Feed Err
+                            </span>
+                          )}
                           {ipo.liveQuote && ipo.issue.status === 'LISTED' && (
                             <span
                               className={`text-[10px] font-mono font-semibold tabular-nums rounded px-1 transition-colors ${
@@ -1254,7 +1362,19 @@ export const HomePage: React.FC<HomePageProps> = ({
                             </div>
                           </div>
                         ) : (
-                          <span className={isDark ? 'text-slate-500' : 'text-slate-400'}>–</span>
+                          <div
+                            title="Numeric GMP is not published by upstream public trackers right now. Displayed as N/A rather than ₹0."
+                          >
+                            <div className={`font-semibold ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>N/A</div>
+                            {ipo.issue.gmpRating && ipo.issue.gmpRating > 0 ? (
+                              <div className="text-[9px] mt-0.5 tracking-tighter" title={`Upstream rating: ${ipo.issue.gmpRating}/5`}>
+                                {'🔥'.repeat(Math.min(5, Math.max(1, ipo.issue.gmpRating)))}
+                              </div>
+                            ) : null}
+                            <div className={`text-[9px] mt-0.5 ${isDark ? 'text-slate-500' : 'text-slate-400'}`}>
+                              {formatGmpContextLabel(ipo.issue.status, primaryGmpQuote?.lastUpdated, isTba)}
+                            </div>
+                          </div>
                         )}
                       </td>
 
@@ -1785,9 +1905,14 @@ export const HomePage: React.FC<HomePageProps> = ({
               const qibSub =
                 ipo.subscriptions.find((s) => s.category.includes('QIB') || s.category.includes('Qualified'))
                   ?.multiplier || 0;
-              const latestGmp = ipo.gmpQuotes[0]?.gmp || 0;
+              const primaryGmpQuote = ipo.gmpQuotes[0];
+              const hasGmpQuote = isGmpQuoteAvailable(primaryGmpQuote);
+              const latestGmp = primaryGmpQuote?.gmp ?? 0;
               const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh === 0;
-              const gmpPremiumPct = !isTba && ipo.issue.priceBandHigh > 0 ? (latestGmp / ipo.issue.priceBandHigh) * 100 : null;
+              const gmpPremiumPct =
+                hasGmpQuote && !isTba && ipo.issue.priceBandHigh > 0
+                  ? (latestGmp / ipo.issue.priceBandHigh) * 100
+                  : null;
               const latestFs = ipo.financials[ipo.financials.length - 1];
               const roe = latestFs && latestFs.netWorth ? (latestFs.pat / latestFs.netWorth) * 100 : 0;
               const isUpcoming = ipo.issue.status === 'UPCOMING' || ipo.issue.status === 'OPEN';
@@ -1959,20 +2084,33 @@ export const HomePage: React.FC<HomePageProps> = ({
 
                       <div className="flex justify-between items-center">
                         <span className={isDark ? 'text-slate-400' : 'text-slate-500'}>Reported Unofficial GMP:</span>
-                        <span className={`font-mono font-bold tabular-nums ${
-                          latestGmp < 0
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-emerald-600 dark:text-emerald-400'
-                        }`}>
-                          {latestGmp >= 0 ? '+' : '-'}₹{Math.abs(latestGmp)}
-                          {gmpPremiumPct !== null
-                            ? ` (${gmpPremiumPct >= 0 ? '+' : ''}${gmpPremiumPct.toFixed(1)}%)`
-                            : ipo.issue.status === 'LISTED'
-                            ? ' (Post-Listing)'
-                            : ipo.issue.status === 'CLOSED' || ipo.issue.status === 'ALLOTMENT_OUT'
-                            ? ' (Final GMP)'
-                            : ' (Price Band Awaited)'}
-                        </span>
+                        {hasGmpQuote ? (
+                          <span className={`font-mono font-bold tabular-nums ${
+                            latestGmp < 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : latestGmp > 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : isDark
+                              ? 'text-slate-300'
+                              : 'text-slate-600'
+                          }`}>
+                            {latestGmp > 0 ? '+' : latestGmp < 0 ? '-' : ''}₹{Math.abs(latestGmp)}
+                            {gmpPremiumPct !== null
+                              ? ` (${gmpPremiumPct > 0 ? '+' : ''}${gmpPremiumPct.toFixed(1)}%)`
+                              : ipo.issue.status === 'LISTED'
+                              ? ' (Post-Listing)'
+                              : ipo.issue.status === 'CLOSED' || ipo.issue.status === 'ALLOTMENT_OUT'
+                              ? ' (Final GMP)'
+                              : ' (Price Band Awaited)'}
+                          </span>
+                        ) : (
+                          <span
+                            className={`font-mono font-semibold ${isDark ? 'text-slate-400' : 'text-slate-500'}`}
+                            title="Numeric GMP not published by upstream tracker"
+                          >
+                            N/A
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>

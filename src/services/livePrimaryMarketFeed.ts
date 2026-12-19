@@ -6,6 +6,7 @@ import { resolveOfficialCompanyWebsite } from './financialMathEngine';
 const CHITTORGARH_HOST = 'https://webnodejs.chittorgarh.com/cloud/report/data-read';
 const INVESTORGAIN_GMP_URL = 'https://www.investorgain.com/report/live-ipo-gmp/331/';
 const IPOWATCH_GMP_URL = 'https://ipowatch.in/ipo-grey-market-premium-latest-ipo-gmp/';
+const IPOMARKET_GMP_URL = 'https://ipomarket.in/gmp';
 
 const FETCH_HEADERS = {
   'User-Agent':
@@ -13,14 +14,23 @@ const FETCH_HEADERS = {
   Accept: 'application/json, text/html, */*',
 };
 
+export interface LivePrimaryMarketRowError {
+  company: string;
+  source: string;
+  error: string;
+}
+
 export interface LivePrimaryMarketMeta {
   lastSyncedAt: string;
   calendarRowsFetched: number;
   subscriptionRowsFetched: number;
   gmpRowsFetched: number;
+  gmpAvailableCount: number;
   liveInjectedCount: number;
   liveUpdatedCount: number;
   sources: string[];
+  feedErrors: string[];
+  rowErrors: LivePrimaryMarketRowError[];
 }
 
 interface ParsedCalendarRow {
@@ -71,13 +81,21 @@ interface ParsedGmpRow {
   cleanName: string;
   normKey: string;
   gmp: number;
+  hasGmpValue: boolean;
   trend: string;
   priceBandLow: number;
   priceBandHigh: number;
   boardHint: string;
   statusHint: string;
   lastUpdated: string;
+  sourceName?: string;
+  sourceUrl?: string;
+  openDate?: string;
+  closeDate?: string;
 }
+
+// Persistent in-memory fallback so brief upstream blips never wipe verified numeric GMP to ₹0/N/A
+const lastKnownGoodGmpByKey = new Map<string, GMPQuote>();
 
 interface ParsedInvestorGainRow {
   cleanName: string;
@@ -89,6 +107,8 @@ interface ParsedInvestorGainRow {
   hasGmpValue: boolean;
   gmpLow: number;
   gmpHigh: number;
+  rating: number;
+  hasAnchor?: boolean;
   subTotal: number;
   issuePrice: number;
   issueSizeCr: number;
@@ -549,47 +569,113 @@ function parseShortDayMonthToIso(raw: string): string {
 function buildMultiSourceGmpQuotes(
   ig: ParsedInvestorGainRow | undefined,
   gmp: ParsedGmpRow | undefined,
-  existing: GMPQuote[] = []
+  existing: GMPQuote[] = [],
+  ipomarket?: ParsedGmpRow | undefined,
+  normKey?: string
 ): GMPQuote[] {
   const quotes: GMPQuote[] = [];
+  if (ipomarket) {
+    const q: GMPQuote = {
+      source: ipomarket.sourceName || 'IPOMarket Live GMP Feed',
+      sourceUrl: ipomarket.sourceUrl || IPOMARKET_GMP_URL,
+      gmp: ipomarket.hasGmpValue ? ipomarket.gmp : 0,
+      isAvailable: ipomarket.hasGmpValue,
+      lastUpdated: ipomarket.hasGmpValue
+        ? ipomarket.lastUpdated
+          ? `Live • ${ipomarket.lastUpdated}`
+          : 'Live GMP Feed'
+        : ipomarket.lastUpdated
+        ? `GMP N/A • Updated ${ipomarket.lastUpdated}`
+        : 'GMP N/A (Upstream Feed)',
+      status: ipomarket.hasGmpValue ? 'ACTIVE' : 'UNAVAILABLE',
+    };
+    quotes.push(q);
+    if (normKey && q.isAvailable) {
+      lastKnownGoodGmpByKey.set(normKey, q);
+    }
+  }
   if (ig) {
-    quotes.push({
+    const q: GMPQuote = {
       source: 'InvestorGain Live GMP Desk',
       sourceUrl: INVESTORGAIN_GMP_URL,
-      gmp: ig.gmp,
-      lastUpdated: ig.updatedOn ? `Live • ${ig.updatedOn} IST` : 'Live GMP Feed',
-      status: 'ACTIVE',
-    });
+      gmp: ig.hasGmpValue ? ig.gmp : 0,
+      isAvailable: ig.hasGmpValue,
+      lastUpdated: ig.hasGmpValue
+        ? ig.updatedOn
+          ? `Live • ${ig.updatedOn} IST`
+          : 'Live GMP Feed'
+        : ig.updatedOn
+        ? `GMP N/A • Updated ${ig.updatedOn} IST`
+        : 'GMP N/A (Upstream Feed)',
+      status: ig.hasGmpValue ? 'ACTIVE' : 'UNAVAILABLE',
+    };
+    quotes.push(q);
+    if (normKey && q.isAvailable) {
+      lastKnownGoodGmpByKey.set(normKey, q);
+    }
   }
   if (gmp) {
-    quotes.push({
-      source: 'IPOWatch Live GMP Tracker',
-      sourceUrl: IPOWATCH_GMP_URL,
-      gmp: gmp.gmp,
-      lastUpdated: gmp.lastUpdated ? `Live • ${gmp.lastUpdated}` : 'Live GMP Feed',
-      status: 'ACTIVE',
-    });
+    const q: GMPQuote = {
+      source: gmp.sourceName || 'IPOWatch Live GMP Tracker',
+      sourceUrl: gmp.sourceUrl || IPOWATCH_GMP_URL,
+      gmp: gmp.hasGmpValue ? gmp.gmp : 0,
+      isAvailable: gmp.hasGmpValue,
+      lastUpdated: gmp.hasGmpValue
+        ? gmp.lastUpdated
+          ? `Live • ${gmp.lastUpdated}`
+          : 'Live GMP Feed'
+        : gmp.lastUpdated
+        ? `GMP N/A • Updated ${gmp.lastUpdated}`
+        : 'GMP N/A (Upstream Feed)',
+      status: gmp.hasGmpValue ? 'ACTIVE' : 'UNAVAILABLE',
+    };
+    quotes.push(q);
+    if (normKey && q.isAvailable) {
+      lastKnownGoodGmpByKey.set(normKey, q);
+    }
   }
+
+  // If no current upstream feed published numeric GMP, fall back to last-known-good quote marked DELAYED
+  const hasAnyAvailable = quotes.some((q) => q.isAvailable);
+  if (!hasAnyAvailable && normKey) {
+    const cached = lastKnownGoodGmpByKey.get(normKey);
+    if (cached) {
+      const delayedLabel = cached.lastUpdated.replace(/^Live\s*•\s*/i, 'Last verified • ');
+      quotes.unshift({
+        ...cached,
+        status: 'DELAYED',
+        lastUpdated: delayedLabel,
+      });
+    }
+  }
+
   if (quotes.length === 0) {
     if (existing.length > 0) return existing;
     return [
       {
         source: 'Live Grey Market Tracker',
-        sourceUrl: INVESTORGAIN_GMP_URL,
+        sourceUrl: IPOMARKET_GMP_URL,
         gmp: 0,
-        lastUpdated: 'Live Exchange Calendar Sync',
-        status: 'ACTIVE',
+        isAvailable: false,
+        lastUpdated: 'GMP N/A (No Aggregator Quote)',
+        status: 'UNAVAILABLE',
       },
     ];
   }
-  return quotes;
+
+  // Always promote active/verified numeric GMP quotes ahead of UNAVAILABLE metadata-only rows
+  return quotes.sort((a, b) => {
+    const rank = (q: GMPQuote) => (q.status === 'ACTIVE' && q.isAvailable ? 2 : q.status === 'DELAYED' && q.isAvailable ? 1 : 0);
+    return rank(b) - rank(a);
+  });
 }
 
 function buildSynthesizedIPORecord(
   cal: ParsedCalendarRow,
   sub: ParsedSubscriptionRow | undefined,
   gmp: ParsedGmpRow | undefined,
-  ig?: ParsedInvestorGainRow
+  ig?: ParsedInvestorGainRow,
+  ipomarket?: ParsedGmpRow
 ): IPORecord {
   const enriched = ENRICHED_METADATA_BY_KEY[cal.normKey];
   const inferred = inferIndustryFromName(cal.cleanName);
@@ -644,8 +730,8 @@ function buildSynthesizedIPORecord(
       ? [cal.leadManager]
       : ['BRLM Details Awaited'];
 
-  const gmpQuotes = buildMultiSourceGmpQuotes(ig, gmp);
-  const gmpValue = gmpQuotes[0]?.gmp ?? 0;
+  const gmpQuotes = buildMultiSourceGmpQuotes(ig, gmp, [], ipomarket, cal.normKey);
+  const gmpValue = gmpQuotes[0]?.isAvailable ? gmpQuotes[0].gmp : 0;
 
   const subscriptions = sub
     ? buildSubscriptionRows(sub, totalSize, high)
@@ -824,6 +910,8 @@ function buildSynthesizedIPORecord(
             : 'FLAT'
           : 'FLAT',
       gmpRange: ig && (ig.gmpHigh !== 0 || ig.gmpLow !== 0) ? { low: ig.gmpLow, high: ig.gmpHigh } : undefined,
+      gmpRating: ig && ig.rating > 0 ? ig.rating : undefined,
+      hasAnchorBook: ig?.hasAnchor,
       objectsOfIssue:
         freshCr > 0
           ? [
@@ -1086,175 +1174,398 @@ async function fetchLiveSubscriptions(): Promise<ParsedSubscriptionRow[]> {
   return Array.from(byKey.values());
 }
 
-// Fetch live GMP tracker table from IPOWatch
-async function fetchLiveGmpTable(): Promise<ParsedGmpRow[]> {
+// Fetch live GMP tracker table from IPOWatch (header-driven so Price Band is never misread as GMP)
+async function fetchLiveGmpTable(
+  feedErrors: string[],
+  rowErrors: LivePrimaryMarketRowError[]
+): Promise<ParsedGmpRow[]> {
   try {
     const res = await fetch(IPOWATCH_GMP_URL, {
       headers: { ...FETCH_HEADERS, Referer: 'https://ipowatch.in/' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      feedErrors.push(`IPOWatch returned HTTP ${res.status}`);
+      return [];
+    }
     const html = await res.text();
     const tables = html.match(/<table[\s\S]*?<\/table>/gi) || [];
     const results: ParsedGmpRow[] = [];
 
     for (const tableHtml of tables.slice(0, 1)) {
       const trs = tableHtml.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+      if (trs.length < 2) continue;
+      const headerRow = trs[0] || '';
+      const headers = (headerRow.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) => stripHtml(c).toLowerCase());
+      const findCol = (re: RegExp) => headers.findIndex((h) => re.test(h));
+      const idxName = findCol(/ipo\s*name|company|^name$/);
+      const idxGmp = findCol(/\bgmp\b|grey\s*market/);
+      const idxTrend = findCol(/trend|rating/);
+      const idxBand = findCol(/price\s*band|price/);
+      const idxType = findCol(/type|board|category/);
+      const idxStatus = findCol(/status/);
+      const idxUpdated = findCol(/updated|date/);
+
+      if (idxGmp === -1) {
+        feedErrors.push('IPOWatch table no longer publishes a numeric GMP column (metadata-only fallback active).');
+      }
+
       for (let i = 1; i < trs.length; i++) {
-        const cells = (trs[i].match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) => stripHtml(c));
-        if (cells.length < 4) continue;
-        const cleanName = cleanCompanyDisplayName(cells[0]);
-        if (!cleanName || cleanName.toLowerCase() === 'ipo name') continue;
+        try {
+          const cells = (trs[i].match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) => stripHtml(c));
+          if (cells.length < 3) continue;
+          const rawName = idxName >= 0 ? cells[idxName] || '' : cells[0] || '';
+          const cleanName = cleanCompanyDisplayName(rawName);
+          if (!cleanName || /^ipo\s*name$/i.test(cleanName)) continue;
 
-        const gmpNum = parseNum(cells[1]);
-        const band = parsePriceBand(cells[3]);
+          const gmpCell = idxGmp >= 0 ? cells[idxGmp] || '' : '';
+          const hasNumericGmp = idxGmp >= 0 && /₹?\s*-?\d/.test(gmpCell) && !/(--|n\/?a|tba)/i.test(gmpCell);
+          const gmpNum = hasNumericGmp ? parseNum(gmpCell) : 0;
+          const bandCell = idxBand >= 0 ? cells[idxBand] || '' : '';
+          const band = parsePriceBand(bandCell);
 
-        results.push({
-          cleanName,
-          normKey: normalizeCompanyKey(cleanName),
-          gmp: gmpNum,
-          trend: cells[2] || '→',
-          priceBandLow: band.low,
-          priceBandHigh: band.high,
-          boardHint: cells[5] || '',
-          statusHint: cells[6] || '',
-          lastUpdated: cells[7] || getCurrentISTDateString(),
-        });
+          results.push({
+            cleanName,
+            normKey: normalizeCompanyKey(cleanName),
+            gmp: gmpNum,
+            hasGmpValue: hasNumericGmp,
+            trend: idxTrend >= 0 ? cells[idxTrend] || '→' : '→',
+            priceBandLow: band.low,
+            priceBandHigh: band.high,
+            boardHint: idxType >= 0 ? cells[idxType] || '' : '',
+            statusHint: idxStatus >= 0 ? cells[idxStatus] || '' : '',
+            lastUpdated: idxUpdated >= 0 ? cells[idxUpdated] || getCurrentISTDateString() : getCurrentISTDateString(),
+          });
+        } catch (rowErr: any) {
+          rowErrors.push({
+            company: `Row #${i}`,
+            source: 'IPOWatch',
+            error: rowErr?.message || String(rowErr),
+          });
+        }
       }
     }
 
     return results;
-  } catch {
+  } catch (err: any) {
+    const msg = `IPOWatch fetch failed: ${err?.message || err}`;
+    console.warn(`[PrimaryFeed] ${msg}`);
+    feedErrors.push(msg);
     return [];
   }
 }
 
-// Fetch minute-level live GMP, exact Lot Size, BoA Allotment Date, Issue Size & GMP History from InvestorGain
-async function fetchLiveInvestorGainTable(): Promise<ParsedInvestorGainRow[]> {
+// Fetch live InvestorGain table (header-driven so shifted columns like Anchor ✅/❌ or 🔥Rating never corrupt GMP or Updated-On)
+async function fetchLiveInvestorGainTable(
+  feedErrors: string[],
+  rowErrors: LivePrimaryMarketRowError[]
+): Promise<ParsedInvestorGainRow[]> {
   try {
     const res = await fetch(INVESTORGAIN_GMP_URL, {
       headers: { ...FETCH_HEADERS, Referer: 'https://www.investorgain.com/' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      feedErrors.push(`InvestorGain returned HTTP ${res.status}`);
+      return [];
+    }
     const html = await res.text();
     const tables = html.match(/<table[\s\S]*?<\/table>/gi) || [];
     const firstTable = tables[0];
-    if (!firstTable) return [];
+    if (!firstTable) {
+      feedErrors.push('InvestorGain response did not contain a live IPO table.');
+      return [];
+    }
 
     const trs = firstTable.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+    if (trs.length < 2) return [];
+
+    // Resolve dynamic column indices from header row (handles column removals/shifts safely)
+    const headerRow = trs[0] || '';
+    const rawHeaders = (headerRow.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) =>
+      stripHtml(c).replace(/[▲▼]/g, '').replace(/&#128293;/g, '').trim().toLowerCase()
+    );
+    const colIdx = (re: RegExp) => rawHeaders.findIndex((h) => re.test(h));
+    const idxName = colIdx(/\bname\b/);
+    const idxGmp = colIdx(/\bgmp\b/);
+    const idxRating = colIdx(/rating/);
+    const idxSub = colIdx(/\bsub\b/);
+    const idxPrice = colIdx(/price/);
+    const idxSize = colIdx(/ipo\s*size|size/);
+    const idxLot = colIdx(/\blot\b/);
+    const idxOpen = colIdx(/\bopen\b/);
+    const idxClose = colIdx(/\bclose\b/);
+    const idxAllot = colIdx(/boa|allot/);
+    const idxListing = colIdx(/listing/);
+    const idxUpdated = colIdx(/updated/);
+    const idxAnchor = colIdx(/anchor/);
+
+    if (idxGmp === -1) {
+      feedErrors.push('InvestorGain table currently omits the numeric GMP column (showing Rating/Sub/Dates/Anchor accurately).');
+    }
+
     const results: ParsedInvestorGainRow[] = [];
 
     for (let i = 1; i < trs.length; i++) {
-      const cells = (trs[i].match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) => stripHtml(c));
-      if (cells.length < 12) continue;
+      let rowLabel = `Row #${i}`;
+      try {
+        const rawCellMatches = trs[i].match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || [];
+        if (rawCellMatches.length < 5) continue;
+        const cells = rawCellMatches.map((c) => stripHtml(c));
 
-      const rawNameCell = cells[0] || '';
-      if (!rawNameCell || /^name\b/i.test(rawNameCell)) continue;
+        const rawNameCell = (idxName >= 0 ? cells[idxName] : cells[0]) || '';
+        rowLabel = rawNameCell.slice(0, 60) || rowLabel;
+        if (!rawNameCell || /^name\b/i.test(rawNameCell)) continue;
 
-      // Detect status flag & board type before stripping suffixes
-      const isListedCell = /L@|\[email|listed|\([+-]?\d+(\.\d+)?%\)/i.test(rawNameCell);
-      const upperName = rawNameCell.toUpperCase();
-      const isSme = upperName.includes('NSE SME') || upperName.includes('BSE SME') || upperName.includes('SME');
-      const exchange = isSme
-        ? upperName.includes('BSE SME')
-          ? 'BSE SME'
-          : 'NSE Emerge (SME)'
-        : 'NSE & BSE Mainboard';
+        // Detect status flag & board type before stripping suffixes
+        const isListedCell = /L@|\[email|listed|\([+-]?\d+(\.\d+)?%\)/i.test(rawNameCell);
+        const upperName = rawNameCell.toUpperCase();
+        const isSme = upperName.includes('NSE SME') || upperName.includes('BSE SME') || upperName.includes('SME');
+        const exchange = isSme
+          ? upperName.includes('BSE SME')
+            ? 'BSE SME'
+            : 'NSE Emerge (SME)'
+          : 'NSE & BSE Mainboard';
 
-      let statusHint: 'OPEN' | 'UPCOMING' | 'CLOSED' | 'LISTED' = 'UPCOMING';
-      if (isListedCell) {
-        statusHint = 'LISTED';
-      } else if (/\s+O\s*$/.test(rawNameCell)) {
-        statusHint = 'OPEN';
-      } else if (/\s+(CT|C)\s*$/.test(rawNameCell)) {
-        statusHint = 'CLOSED';
-      } else if (/\s+U\s*$/.test(rawNameCell)) {
-        statusHint = 'UPCOMING';
-      }
-
-      const cleanedName = rawNameCell
-        .replace(/\[email[^\]]*\][\s\S]*$/i, '')
-        .replace(/\bL@[\s\S]*$/i, '')
-        .replace(/\s+(NSE\s+SME|BSE\s+SME|IPO)\b/gi, '')
-        .replace(/\s+(O|U|C|CT|LT|L)\s*$/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-      if (!cleanedName || cleanedName.length < 2) continue;
-      const normKey = normalizeCompanyKey(cleanedName);
-      if (!normKey) continue;
-
-      // Parse GMP cell: e.g. "₹ 20 (30.77%) 20 ↓ / 24 ↑" or "₹ -- (0.00%) 0 ↓ / 0 ↑" or "₹ -5 (-3.0%)"
-      const gmpCell = cells[1] || '';
-      const hasDashGmp = /₹\s*--/.test(gmpCell);
-      const gmpMatch = gmpCell.match(/₹\s*(-?\d+(?:\.\d+)?)/);
-      const gmp = !hasDashGmp && gmpMatch ? Number(gmpMatch[1]) : 0;
-      const rangeMatch = gmpCell.match(/(-?\d+(?:\.\d+)?)\s*↓\s*\/\s*(-?\d+(?:\.\d+)?)\s*↑/);
-      const gmpLow = rangeMatch ? Number(rangeMatch[1]) : gmp;
-      const gmpHigh = rangeMatch ? Number(rangeMatch[2]) : gmp;
-
-      const subTotal = parseNum(cells[3]);
-      const issuePrice = parseNum(cells[4]);
-      const issueSizeCr = parseNum(cells[5]);
-      const lotSize = Math.round(parseNum(cells[6]));
-
-      const openDate = parseShortDayMonthToIso(cells[7] || '');
-      const closeDate = parseShortDayMonthToIso(cells[8] || '');
-      const allotmentDate = parseShortDayMonthToIso(cells[9] || '');
-      const listingDate = parseShortDayMonthToIso(cells[10] || '');
-      const updatedOn = (cells[11] || '').trim();
-
-      // Extract multi-day GMP history from Open / Close / Listing cell annotations ("26-Nov GMP: 7")
-      const historyMap = new Map<string, number>();
-      const tryAddHistory = (cellText: string, fallbackIso: string) => {
-        const hm = cellText.match(/GMP:\s*(-?\d+(?:\.\d+)?)/i);
-        const iso = parseShortDayMonthToIso(cellText) || fallbackIso;
-        if (hm && iso) {
-          historyMap.set(iso, Number(hm[1]));
+        let statusHint: 'OPEN' | 'UPCOMING' | 'CLOSED' | 'LISTED' = 'UPCOMING';
+        if (isListedCell) {
+          statusHint = 'LISTED';
+        } else if (/\s+O\s*$/.test(rawNameCell)) {
+          statusHint = 'OPEN';
+        } else if (/\s+(CT|C)\s*$/.test(rawNameCell)) {
+          statusHint = 'CLOSED';
+        } else if (/\s+U\s*$/.test(rawNameCell)) {
+          statusHint = 'UPCOMING';
         }
-      };
-      tryAddHistory(cells[7] || '', openDate);
-      tryAddHistory(cells[8] || '', closeDate);
-      tryAddHistory(cells[10] || '', listingDate);
-      const updatedIso = parseShortDayMonthToIso(updatedOn) || getCurrentISTDateString();
-      if (!hasDashGmp || historyMap.size === 0) {
-        historyMap.set(updatedIso, gmp);
+
+        const cleanedName = rawNameCell
+          .replace(/\[email[^\]]*\][\s\S]*$/i, '')
+          .replace(/\bL@[\s\S]*$/i, '')
+          .replace(/\s+(NSE\s+SME|BSE\s+SME|IPO)\b/gi, '')
+          .replace(/\s+(O|U|C|CT|LT|L)\s*$/g, '')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        if (!cleanedName || cleanedName.length < 2) continue;
+        const normKey = normalizeCompanyKey(cleanedName);
+        if (!normKey) continue;
+
+        // Only parse GMP if the table actually contains a dedicated GMP column
+        let gmp = 0;
+        let hasGmpValue = false;
+        let gmpLow = 0;
+        let gmpHigh = 0;
+        if (idxGmp >= 0 && cells[idxGmp]) {
+          const gmpCell = cells[idxGmp];
+          const hasDashGmp = /₹\s*--/.test(gmpCell) || /^(-|--|n\/?a)$/i.test(gmpCell.trim());
+          const gmpMatch = gmpCell.match(/₹?\s*(-?\d+(?:\.\d+)?)/);
+          if (!hasDashGmp && gmpMatch) {
+            gmp = Number(gmpMatch[1]);
+            hasGmpValue = Number.isFinite(gmp);
+            const rangeMatch = gmpCell.match(/(-?\d+(?:\.\d+)?)\s*↓\s*\/\s*(-?\d+(?:\.\d+)?)\s*↑/);
+            gmpLow = rangeMatch ? Number(rangeMatch[1]) : gmp;
+            gmpHigh = rangeMatch ? Number(rangeMatch[2]) : gmp;
+          }
+        }
+
+        // Count fire rating emojis (🔥 or &#128293;)
+        const rawRatingCell = idxRating >= 0 ? rawCellMatches[idxRating] || '' : '';
+        const rating = (rawRatingCell.match(/&#128293;|🔥/g) || []).length;
+
+        // Parse Anchor column cleanly (✅ = true, ❌ = false) instead of leaking into updatedOn!
+        const anchorText = idxAnchor >= 0 ? cells[idxAnchor] || '' : '';
+        const hasAnchor = anchorText.includes('✅')
+          ? true
+          : anchorText.includes('❌')
+          ? false
+          : undefined;
+
+        const subTotal = idxSub >= 0 ? parseNum(cells[idxSub]) : 0;
+        const issuePrice = idxPrice >= 0 ? parseNum(cells[idxPrice]) : 0;
+        const issueSizeCr = idxSize >= 0 ? parseNum(cells[idxSize]) : 0;
+        const lotSize = idxLot >= 0 ? Math.round(parseNum(cells[idxLot])) : 0;
+
+        const openCell = idxOpen >= 0 ? cells[idxOpen] || '' : '';
+        const closeCell = idxClose >= 0 ? cells[idxClose] || '' : '';
+        const allotCell = idxAllot >= 0 ? cells[idxAllot] || '' : '';
+        const listingCell = idxListing >= 0 ? cells[idxListing] || '' : '';
+        const rawUpdatedOn = idxUpdated >= 0 ? (cells[idxUpdated] || '').trim() : '';
+        const updatedOn = /[✅❌]/.test(rawUpdatedOn) ? '' : rawUpdatedOn;
+
+        const openDate = parseShortDayMonthToIso(openCell);
+        const closeDate = parseShortDayMonthToIso(closeCell);
+        const allotmentDate = parseShortDayMonthToIso(allotCell);
+        const listingDate = parseShortDayMonthToIso(listingCell);
+
+        const historyMap = new Map<string, number>();
+        if (hasGmpValue) {
+          const tryAddHistory = (cellText: string, fallbackIso: string) => {
+            const hm = cellText.match(/GMP:\s*(-?\d+(?:\.\d+)?)/i);
+            const iso = parseShortDayMonthToIso(cellText) || fallbackIso;
+            if (hm && iso) {
+              historyMap.set(iso, Number(hm[1]));
+            }
+          };
+          tryAddHistory(openCell, openDate);
+          tryAddHistory(closeCell, closeDate);
+          tryAddHistory(listingCell, listingDate);
+          const updatedIso = parseShortDayMonthToIso(updatedOn) || getCurrentISTDateString();
+          historyMap.set(updatedIso, gmp);
+        }
+
+        const historyPoints = Array.from(historyMap.entries())
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([date, val]) => ({
+            date,
+            gmp: val,
+            source: 'InvestorGain Live GMP',
+          }));
+
+        results.push({
+          cleanName: cleanedName,
+          normKey,
+          boardType: isSme ? 'SME' : 'MAINBOARD',
+          exchange,
+          statusHint,
+          gmp,
+          hasGmpValue,
+          gmpLow,
+          gmpHigh,
+          rating,
+          hasAnchor,
+          subTotal,
+          issuePrice,
+          issueSizeCr,
+          lotSize,
+          openDate,
+          closeDate,
+          allotmentDate,
+          listingDate,
+          updatedOn,
+          historyPoints,
+        });
+      } catch (rowErr: any) {
+        const msg = rowErr?.message || String(rowErr);
+        console.warn(`[InvestorGain] Isolated row parse failure for "${rowLabel}":`, msg);
+        rowErrors.push({ company: rowLabel, source: 'InvestorGain', error: msg });
       }
-
-      const historyPoints = Array.from(historyMap.entries())
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([date, val]) => ({
-          date,
-          gmp: val,
-          source: 'InvestorGain Live GMP',
-        }));
-
-      results.push({
-        cleanName: cleanedName,
-        normKey,
-        boardType: isSme ? 'SME' : 'MAINBOARD',
-        exchange,
-        statusHint,
-        gmp,
-        hasGmpValue: !hasDashGmp,
-        gmpLow,
-        gmpHigh,
-        subTotal,
-        issuePrice,
-        issueSizeCr,
-        lotSize,
-        openDate,
-        closeDate,
-        allotmentDate,
-        listingDate,
-        updatedOn,
-        historyPoints,
-      });
     }
 
     return results;
-  } catch {
+  } catch (err: any) {
+    const msg = `InvestorGain fetch failed: ${err?.message || err}`;
+    console.warn(`[PrimaryFeed] ${msg}`);
+    feedErrors.push(msg);
+    return [];
+  }
+}
+
+// Fetch live numeric GMP table from IPOMarket.in (/gmp) — parses both Mainboard & SME tables via dynamic headers
+async function fetchLiveIpoMarketGmp(
+  feedErrors: string[],
+  rowErrors: LivePrimaryMarketRowError[]
+): Promise<ParsedGmpRow[]> {
+  try {
+    const res = await fetch(IPOMARKET_GMP_URL, {
+      headers: { ...FETCH_HEADERS, Referer: 'https://ipomarket.in/' },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) {
+      feedErrors.push(`IPOMarket returned HTTP ${res.status}`);
+      return [];
+    }
+    const html = await res.text();
+    const tables = html.match(/<table[\s\S]*?<\/table>/gi) || [];
+    const results: ParsedGmpRow[] = [];
+    let foundGmpHeader = false;
+
+    for (let ti = 0; ti < tables.length; ti++) {
+      const tableHtml = tables[ti] || '';
+      const trs = tableHtml.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+      if (trs.length < 2) continue;
+
+      const headerRow = trs[0] || '';
+      const headers = (headerRow.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) =>
+        stripHtml(c).replace(/[↕▲▼]/g, '').trim().toLowerCase()
+      );
+      const findCol = (re: RegExp) => headers.findIndex((h) => re.test(h));
+      const idxName = findCol(/company|ipo\s*name|^name$/);
+      const idxGmp = findCol(/\bgmp\s*\(₹\)|^gmp$/i);
+      const idxBand = findCol(/price\s*band/);
+      const idxOpen = findCol(/open\s*date|^open$/);
+      const idxClose = findCol(/close\s*date|^close$/);
+      const idxStatus = findCol(/^status$/);
+      const idxUpdated = findCol(/updated/);
+
+      // Only parse live GMP tables (skip listed final % table & glossary table)
+      if (idxName === -1 || idxGmp === -1) continue;
+      foundGmpHeader = true;
+
+      const isSmeTable = ti === 1;
+
+      for (let i = 1; i < trs.length; i++) {
+        let rowLabel = `Row #${i}`;
+        try {
+          const rowHtml = trs[i] || '';
+          const cells = (rowHtml.match(/<t[dh][\s\S]*?<\/t[dh]>/gi) || []).map((c) => stripHtml(c));
+          if (cells.length <= Math.max(idxName, idxGmp)) continue;
+
+          const rawName = cells[idxName] || '';
+          const cleanName = cleanCompanyDisplayName(rawName);
+          if (!cleanName || /^company$/i.test(cleanName)) continue;
+          rowLabel = cleanName;
+
+          const normKey = normalizeCompanyKey(cleanName);
+          if (!normKey) continue;
+
+          const gmpCell = (cells[idxGmp] || '').trim();
+          const hasNumericGmp = /₹?\s*-?\d/.test(gmpCell) && !/(--|n\/?a|tba|^-$)/i.test(gmpCell);
+          const gmpNum = hasNumericGmp ? parseNum(gmpCell) : 0;
+
+          const band = idxBand >= 0 ? parsePriceBand(cells[idxBand] || '') : { low: 0, high: 0 };
+          const statusHint = idxStatus >= 0 ? (cells[idxStatus] || '').trim() : '';
+          const rawUpdated = idxUpdated >= 0 ? (cells[idxUpdated] || '').trim() : '';
+          const lastUpdated = rawUpdated
+            ? /ist/i.test(rawUpdated)
+              ? rawUpdated
+              : `${rawUpdated} IST`
+            : `${getCurrentISTDateString()} IST`;
+          const openDate = idxOpen >= 0 ? parseShortDayMonthToIso(cells[idxOpen] || '') : '';
+          const closeDate = idxClose >= 0 ? parseShortDayMonthToIso(cells[idxClose] || '') : '';
+
+          results.push({
+            cleanName,
+            normKey,
+            gmp: Number.isFinite(gmpNum) ? gmpNum : 0,
+            hasGmpValue: hasNumericGmp && Number.isFinite(gmpNum),
+            trend: '→',
+            priceBandLow: band.low,
+            priceBandHigh: band.high,
+            boardHint: isSmeTable ? 'SME' : 'Mainboard',
+            statusHint,
+            lastUpdated,
+            sourceName: 'IPOMarket Live GMP Feed',
+            sourceUrl: IPOMARKET_GMP_URL,
+            openDate,
+            closeDate,
+          });
+        } catch (rowErr: any) {
+          const msg = rowErr?.message || String(rowErr);
+          console.warn(`[IPOMarket] Isolated row parse failure for "${rowLabel}":`, msg);
+          rowErrors.push({ company: rowLabel, source: 'IPOMarket', error: msg });
+        }
+      }
+    }
+
+    if (!foundGmpHeader) {
+      feedErrors.push('IPOMarket page no longer exposes a numeric GMP (₹) table header.');
+    }
+
+    return results;
+  } catch (err: any) {
+    const msg = `IPOMarket fetch failed: ${err?.message || err}`;
+    console.warn(`[PrimaryFeed] ${msg}`);
+    feedErrors.push(msg);
     return [];
   }
 }
@@ -1264,9 +1575,12 @@ let cachedMeta: LivePrimaryMarketMeta = {
   calendarRowsFetched: 0,
   subscriptionRowsFetched: 0,
   gmpRowsFetched: 0,
+  gmpAvailableCount: 0,
   liveInjectedCount: 0,
   liveUpdatedCount: 0,
   sources: [],
+  feedErrors: [],
+  rowErrors: [],
 };
 
 let lastFetchMs = 0;
@@ -1285,14 +1599,29 @@ export async function syncLivePrimaryMarket(
     return { ipos: existingIpos, meta: cachedMeta };
   }
 
-  const [calendarRows, subRows, igRows, gmpRows] = await Promise.all([
+  const feedErrors: string[] = [];
+  const rowErrors: LivePrimaryMarketRowError[] = [];
+
+  const [calendarRows, subRows, igRows, gmpRows, ipoMarketRows] = await Promise.all([
     fetchLiveCalendar(),
     fetchLiveSubscriptions(),
-    fetchLiveInvestorGainTable(),
-    fetchLiveGmpTable(),
+    fetchLiveInvestorGainTable(feedErrors, rowErrors),
+    fetchLiveGmpTable(feedErrors, rowErrors),
+    fetchLiveIpoMarketGmp(feedErrors, rowErrors),
   ]);
 
-  if (calendarRows.length === 0 && subRows.length === 0 && igRows.length === 0 && gmpRows.length === 0) {
+  if (
+    calendarRows.length === 0 &&
+    subRows.length === 0 &&
+    igRows.length === 0 &&
+    gmpRows.length === 0 &&
+    ipoMarketRows.length === 0
+  ) {
+    cachedMeta = {
+      ...cachedMeta,
+      feedErrors: feedErrors.length > 0 ? feedErrors : ['All upstream primary market feeds returned empty responses.'],
+      rowErrors,
+    };
     return { ipos: existingIpos, meta: cachedMeta };
   }
 
@@ -1324,6 +1653,13 @@ export async function syncLivePrimaryMarket(
     }
   }
 
+  const ipoMarketByNorm = new Map<string, ParsedGmpRow>();
+  for (const row of ipoMarketRows) {
+    if (row.normKey && !ipoMarketByNorm.has(row.normKey)) {
+      ipoMarketByNorm.set(row.normKey, row);
+    }
+  }
+
   const findMatch = <T,>(map: Map<string, T>, normKey: string): T | undefined => {
     const exact = map.get(normKey);
     if (exact) return exact;
@@ -1346,13 +1682,15 @@ export async function syncLivePrimaryMarket(
     const sub = findMatch(subByNorm, key);
     const ig = findMatch(igByNorm, key);
     const gmp = findMatch(gmpByNorm, key);
+    const ipomarket = findMatch(ipoMarketByNorm, key);
 
     if (cal) matchedKeys.add(cal.normKey);
     if (ig) matchedKeys.add(ig.normKey);
     if (gmp) matchedKeys.add(gmp.normKey);
+    if (ipomarket) matchedKeys.add(ipomarket.normKey);
     matchedKeys.add(key);
 
-    if (!cal && !sub && !ig && !gmp) return ipo;
+    if (!cal && !sub && !ig && !gmp && !ipomarket) return ipo;
 
     liveUpdatedCount++;
 
@@ -1362,6 +1700,8 @@ export async function syncLivePrimaryMarket(
     const nextBandHigh =
       cal && cal.priceBandHigh > 0
         ? cal.priceBandHigh
+        : ipomarket && ipomarket.priceBandHigh > 0 && ipo.issue.priceBandHigh <= 0
+        ? ipomarket.priceBandHigh
         : ig && ig.issuePrice > 0 && ipo.issue.priceBandHigh <= 0
         ? ig.issuePrice
         : gmp && gmp.priceBandHigh > 0 && ipo.issue.priceBandHigh <= 0
@@ -1370,6 +1710,8 @@ export async function syncLivePrimaryMarket(
     const nextBandLow =
       cal && cal.priceBandLow > 0
         ? cal.priceBandLow
+        : ipomarket && ipomarket.priceBandLow > 0 && ipo.issue.priceBandLow <= 0
+        ? ipomarket.priceBandLow
         : gmp && gmp.priceBandLow > 0 && ipo.issue.priceBandLow <= 0
         ? gmp.priceBandLow
         : ig && ig.issuePrice > 0 && ipo.issue.priceBandLow <= 0
@@ -1403,17 +1745,34 @@ export async function syncLivePrimaryMarket(
         ? buildSubscriptionRows(sub, nextTotalSize, nextBandHigh)
         : ipo.subscriptions;
 
-    const nextGmpQuotes = ig || gmp ? buildMultiSourceGmpQuotes(ig, gmp, ipo.gmpQuotes) : ipo.gmpQuotes;
+    const nextGmpQuotes =
+      ig || gmp || ipomarket
+        ? buildMultiSourceGmpQuotes(ig, gmp, ipo.gmpQuotes, ipomarket, key)
+        : ipo.gmpQuotes;
     const nextGmpHistory = (() => {
+      const byDate = new Map<string, { date: string; gmp: number; source: string }>();
+      let changed = false;
+      for (const pt of ipo.gmpHistory || []) {
+        if (pt.date) byDate.set(pt.date, pt);
+      }
       if (ig && ig.historyPoints.length > 0) {
-        // Merge existing historical dates with latest live points so intraday changes accumulate cleanly
-        const byDate = new Map<string, { date: string; gmp: number; source: string }>();
-        for (const pt of ipo.gmpHistory || []) {
-          if (pt.date) byDate.set(pt.date, pt);
-        }
         for (const pt of ig.historyPoints) {
-          if (pt.date) byDate.set(pt.date, pt);
+          if (pt.date) {
+            byDate.set(pt.date, pt);
+            changed = true;
+          }
         }
+      }
+      if (ipomarket && ipomarket.hasGmpValue) {
+        const ptDate = parseShortDayMonthToIso(ipomarket.lastUpdated) || getCurrentISTDateString();
+        byDate.set(ptDate, {
+          date: ptDate,
+          gmp: ipomarket.gmp,
+          source: 'IPOMarket Live GMP Feed',
+        });
+        changed = true;
+      }
+      if (changed) {
         return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
       }
       return ipo.gmpHistory;
@@ -1469,6 +1828,8 @@ export async function syncLivePrimaryMarket(
         subscriptionUpdatedAt: nextSubUpdatedAt,
         gmpTrend: nextGmpTrend,
         gmpRange: nextGmpRange,
+        gmpRating: ig && ig.rating > 0 ? ig.rating : ipo.issue.gmpRating,
+        hasAnchorBook: ig?.hasAnchor !== undefined ? ig.hasAnchor : ipo.issue.hasAnchorBook,
       },
       subscriptions: nextSubscriptions,
       gmpQuotes: nextGmpQuotes,
@@ -1489,10 +1850,12 @@ export async function syncLivePrimaryMarket(
     const sub = findMatch(subByNorm, cal.normKey);
     const ig = findMatch(igByNorm, cal.normKey);
     const gmp = findMatch(gmpByNorm, cal.normKey);
-    newLiveIpos.push(buildSynthesizedIPORecord(cal, sub, gmp, ig));
+    const ipomarket = findMatch(ipoMarketByNorm, cal.normKey);
+    newLiveIpos.push(buildSynthesizedIPORecord(cal, sub, gmp, ig, ipomarket));
     matchedKeys.add(cal.normKey);
     if (ig) matchedKeys.add(ig.normKey);
     if (gmp) matchedKeys.add(gmp.normKey);
+    if (ipomarket) matchedKeys.add(ipomarket.normKey);
   }
 
   // 3. Auto-ingest any active / upcoming / closed IPO reported on InvestorGain (including TBA-dated upcoming IPOs like Integris Medtech)
@@ -1524,9 +1887,11 @@ export async function syncLivePrimaryMarket(
       isin: '',
       slug: '',
     };
-    newLiveIpos.push(buildSynthesizedIPORecord(syntheticCal, sub, gmp, ig));
+    const ipomarket = findMatch(ipoMarketByNorm, ig.normKey);
+    newLiveIpos.push(buildSynthesizedIPORecord(syntheticCal, sub, gmp, ig, ipomarket));
     matchedKeys.add(ig.normKey);
     if (gmp) matchedKeys.add(gmp.normKey);
+    if (ipomarket) matchedKeys.add(ipomarket.normKey);
   }
 
   // 4. Also capture any upcoming/open IPO present on IPOWatch (e.g. Encube Ethicals Dec 3–7)
@@ -1560,8 +1925,10 @@ export async function syncLivePrimaryMarket(
     };
     const sub = findMatch(subByNorm, gmp.normKey);
     const ig = findMatch(igByNorm, gmp.normKey);
-    newLiveIpos.push(buildSynthesizedIPORecord(syntheticCal, sub, gmp, ig));
+    const ipomarket = findMatch(ipoMarketByNorm, gmp.normKey);
+    newLiveIpos.push(buildSynthesizedIPORecord(syntheticCal, sub, gmp, ig, ipomarket));
     matchedKeys.add(gmp.normKey);
+    if (ipomarket) matchedKeys.add(ipomarket.normKey);
   }
 
   // Sort with OPEN first, then UPCOMING (earliest opening date first; TBA after dated), then CLOSED, then LISTED (newest first)
@@ -1579,20 +1946,29 @@ export async function syncLivePrimaryMarket(
     return (b.issue.listingDate || '0000-01-01').localeCompare(a.issue.listingDate || '0000-01-01');
   });
 
+  const gmpAvailableCount =
+    ipoMarketRows.filter((r) => r.hasGmpValue).length +
+    igRows.filter((r) => r.hasGmpValue).length +
+    gmpRows.filter((r) => r.hasGmpValue).length;
+
   lastFetchMs = now;
   cachedMeta = {
     lastSyncedAt: new Date().toISOString(),
     calendarRowsFetched: calendarRows.length,
     subscriptionRowsFetched: subRows.length,
-    gmpRowsFetched: igRows.length + gmpRows.length,
+    gmpRowsFetched: ipoMarketRows.length + igRows.length + gmpRows.length,
+    gmpAvailableCount,
     liveInjectedCount: newLiveIpos.length,
     liveUpdatedCount,
     sources: [
+      'IPOMarket.in Live GMP Feed (Mainboard & SME, Header-Validated)',
       'NSE & BSE Live Primary Issue Calendar',
       'NSE & BSE Category-Wise Subscription Feed (Mainboard & SME)',
-      'InvestorGain Minute-Level Live GMP & Lot Desk',
-      'IPOWatch Live GMP Tracker',
+      'InvestorGain Live IPO Desk (Header-Validated Failover)',
+      'IPOWatch Live IPO Tracker (Header-Validated Failover)',
     ],
+    feedErrors,
+    rowErrors: rowErrors.slice(0, 25),
   };
 
   return { ipos: lifecycleResolved, meta: cachedMeta };

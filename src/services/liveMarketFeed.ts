@@ -428,7 +428,12 @@ export async function fetchLiveExchangeQuote(input: LiveQuoteLookupInput): Promi
 export async function refreshAllListedQuotes(
   ipos: IPORecord[],
   forceRefresh = false
-): Promise<{ ipos: IPORecord[]; updatedCount: number; updatedAt: string }> {
+): Promise<{
+  ipos: IPORecord[];
+  updatedCount: number;
+  updatedAt: string;
+  failedRows: Array<{ ticker: string; name: string; error: string }>;
+}> {
   const listedIndices: number[] = [];
   ipos.forEach((ipo, idx) => {
     if (ipo.issue.status === 'LISTED') listedIndices.push(idx);
@@ -436,6 +441,7 @@ export async function refreshAllListedQuotes(
 
   const nextIpos = [...ipos];
   let updatedCount = 0;
+  const failedRows: Array<{ ticker: string; name: string; error: string }> = [];
 
   // Fetch in bounded batches of 6 to stay fast without overwhelming upstream
   const batchSize = 6;
@@ -444,33 +450,53 @@ export async function refreshAllListedQuotes(
     await Promise.all(
       batch.map(async (idx) => {
         const ipo = nextIpos[idx];
-        const liveQuote = await fetchLiveExchangeQuote({
-          cin: ipo.company.cin,
-          ticker: ipo.company.ticker,
-          name: ipo.company.name,
-          exchange: ipo.issue.exchange,
-          bseCode: ipo.issue.bseCode,
-          issuePrice: ipo.issue.priceBandHigh,
-          postIssueSharesCr: ipo.issue.postIssueSharesCr,
-          existingQuote: ipo.liveQuote,
-          timeframe: '1D',
-          forceRefresh,
-        });
+        const tickerLabel = ipo.company.ticker || ipo.company.cin;
+        try {
+          const liveQuote = await fetchLiveExchangeQuote({
+            cin: ipo.company.cin,
+            ticker: ipo.company.ticker,
+            name: ipo.company.name,
+            exchange: ipo.issue.exchange,
+            bseCode: ipo.issue.bseCode,
+            issuePrice: ipo.issue.priceBandHigh,
+            postIssueSharesCr: ipo.issue.postIssueSharesCr,
+            existingQuote: ipo.liveQuote,
+            timeframe: '1D',
+            forceRefresh,
+          });
 
-        if (liveQuote) {
+          if (liveQuote) {
+            nextIpos[idx] = {
+              ...ipo,
+              issue: ipo.issue.syncError ? { ...ipo.issue, syncError: undefined } : ipo.issue,
+              liveQuote,
+            };
+            updatedCount++;
+          } else {
+            const msg = `No live exchange quote returned for ${tickerLabel}`;
+            failedRows.push({ ticker: tickerLabel, name: ipo.company.name, error: msg });
+          }
+        } catch (err: any) {
+          const errorMsg = err?.message || String(err);
+          console.warn(`[LiveMarketFeed] Row fetch failed for ${ipo.company.name} (${tickerLabel}):`, errorMsg);
+          failedRows.push({ ticker: tickerLabel, name: ipo.company.name, error: errorMsg });
           nextIpos[idx] = {
             ...ipo,
-            liveQuote,
+            issue: { ...ipo.issue, syncError: `Quote fetch failed: ${errorMsg}` },
           };
-          updatedCount++;
         }
       })
     );
+  }
+
+  if (failedRows.length > 0) {
+    console.warn(`[LiveMarketFeed] ${failedRows.length} listed ticker(s) had quote fetch issues.`);
   }
 
   return {
     ipos: nextIpos,
     updatedCount,
     updatedAt: new Date().toISOString(),
+    failedRows,
   };
 }

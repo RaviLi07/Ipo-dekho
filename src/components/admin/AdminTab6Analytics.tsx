@@ -25,6 +25,7 @@ import { AdminRole, AuditLogEntry, canRoleIngestIPO } from '../../types/admin';
 import { IPORecord } from '../../types/ipo';
 import { LivePrimaryMarketMeta } from '../../services/livePrimaryMarketFeed';
 import { AdminAnalyticsSummary, AssetDownloadType, TelemetryEventType } from '../../types/telemetry';
+import { isGmpQuoteAvailable } from '../../services/financialMathEngine';
 
 export type AnalyticsWorkspaceView = 'OVERVIEW' | 'DOWNLOADS' | 'SEARCH_GAPS' | 'STREAM';
 
@@ -466,9 +467,13 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
                   <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
                     {liveCounts.activeHighlight.map((ipo) => {
                       const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh <= 0;
-                      const gmp = ipo.gmpQuotes[0]?.gmp ?? 0;
+                      const primaryGmpQuote = ipo.gmpQuotes[0];
+                      const hasGmpQuote = isGmpQuoteAvailable(primaryGmpQuote);
+                      const gmp = primaryGmpQuote?.gmp ?? 0;
                       const gmpPct =
-                        !isTba && ipo.issue.priceBandHigh > 0 ? (gmp / ipo.issue.priceBandHigh) * 100 : null;
+                        hasGmpQuote && !isTba && ipo.issue.priceBandHigh > 0
+                          ? (gmp / ipo.issue.priceBandHigh) * 100
+                          : null;
                       const totalSub =
                         ipo.subscriptions.find(
                           (s) =>
@@ -501,13 +506,15 @@ export const AdminTab6Analytics: React.FC<AdminTab6AnalyticsProps> = ({
                             {isTba ? 'TBA' : `₹${ipo.issue.priceBandLow}–₹${ipo.issue.priceBandHigh}`}
                           </td>
                           <td className="py-2 px-3 text-right">
-                            {ipo.gmpQuotes[0] ? (
-                              <span className={gmp >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                            {hasGmpQuote ? (
+                              <span className={gmp > 0 ? 'text-emerald-300 font-bold' : gmp < 0 ? 'text-rose-300 font-bold' : 'text-slate-300 font-bold'}>
                                 {gmp > 0 ? `+₹${gmp}` : gmp < 0 ? `-₹${Math.abs(gmp)}` : '₹0'}
                                 {gmpPct !== null ? ` (${gmp > 0 ? '+' : ''}${gmpPct.toFixed(1)}%)` : ''}
                               </span>
                             ) : (
-                              <span className="text-slate-500">—</span>
+                              <span className="text-slate-500" title="Numeric GMP unavailable from upstream public feed">
+                                N/A
+                              </span>
                             )}
                           </td>
                           <td className="py-2 px-3 text-right">

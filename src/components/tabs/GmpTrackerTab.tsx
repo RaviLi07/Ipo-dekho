@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { IPORecord } from '../../types/ipo';
 import { useTheme } from '../../context/ThemeContext';
-import { formatGmpContextLabel } from '../../services/financialMathEngine';
+import { formatGmpContextLabel, isGmpQuoteAvailable } from '../../services/financialMathEngine';
 import {
   AlertTriangle,
   ExternalLink,
@@ -168,8 +168,9 @@ export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
               ) : (
                 gmpQuotes.map((q, idx) => {
                   const isTba = !!issue.isPriceBandTba || issue.priceBandHigh <= 0;
-                  const estListingPrice = isTba ? 0 : issue.priceBandHigh + q.gmp;
-                  const estPremiumPct = isTba ? 0 : (q.gmp / issue.priceBandHigh) * 100;
+                  const gmpAvail = isGmpQuoteAvailable(q);
+                  const estListingPrice = isTba || !gmpAvail ? 0 : issue.priceBandHigh + q.gmp;
+                  const estPremiumPct = isTba || !gmpAvail ? 0 : (q.gmp / issue.priceBandHigh) * 100;
 
                   return (
                     <tr key={idx} className={`transition ${isDark ? 'hover:bg-slate-800/40' : 'hover:bg-slate-50'}`}>
@@ -185,16 +186,36 @@ export const GmpTrackerTab: React.FC<GmpTrackerTabProps> = ({
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       </td>
-                      <td className={`p-3 text-right font-bold text-sm ${q.gmp >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                        {q.gmp >= 0 ? '+' : '-'}₹{Math.abs(q.gmp).toFixed(2)}
+                      <td
+                        className={`p-3 text-right font-bold text-sm ${
+                          !gmpAvail
+                            ? isDark
+                              ? 'text-slate-400'
+                              : 'text-slate-500'
+                            : q.gmp >= 0
+                            ? 'text-emerald-500'
+                            : 'text-rose-500'
+                        }`}
+                      >
+                        {!gmpAvail ? 'N/A' : `${q.gmp >= 0 ? '+' : '-'}₹${Math.abs(q.gmp).toFixed(2)}`}
                       </td>
                       <td className="p-3 text-right">{q.kostak ? `₹${q.kostak}` : '-'}</td>
                       <td className="p-3 text-right">{q.subjectToSauda ? `₹${q.subjectToSauda}` : '-'}</td>
                       <td className={`p-3 text-right font-bold ${isDark ? 'text-white' : 'text-slate-900'}`}>
-                        {isTba ? 'TBA' : `₹${estListingPrice.toFixed(2)}`}
+                        {isTba ? 'TBA' : !gmpAvail ? 'N/A' : `₹${estListingPrice.toFixed(2)}`}
                       </td>
-                      <td className={`p-3 text-right font-bold ${estPremiumPct >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                        {isTba ? '–' : `${estPremiumPct >= 0 ? '+' : ''}${estPremiumPct.toFixed(1)}%`}
+                      <td
+                        className={`p-3 text-right font-bold ${
+                          !gmpAvail
+                            ? isDark
+                              ? 'text-slate-400'
+                              : 'text-slate-500'
+                            : estPremiumPct >= 0
+                            ? 'text-emerald-500'
+                            : 'text-rose-500'
+                        }`}
+                      >
+                        {isTba ? '–' : !gmpAvail ? 'N/A' : `${estPremiumPct >= 0 ? '+' : ''}${estPremiumPct.toFixed(1)}%`}
                       </td>
                       <td className={`p-3 text-right text-[10px] ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
                         {formatGmpContextLabel(issue.status, q.lastUpdated, isTba)}

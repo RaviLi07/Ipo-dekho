@@ -153,6 +153,9 @@ export interface IssueDetails {
   subscriptionUpdatedAt?: string;
   gmpTrend?: 'UP' | 'DOWN' | 'FLAT';
   gmpRange?: { low: number; high: number };
+  gmpRating?: number;
+  hasAnchorBook?: boolean;
+  syncError?: string;
   objectsOfIssue: {
     category: string;
     description: string;
@@ -301,10 +304,11 @@ export interface GMPQuote {
   source: string;
   sourceUrl: string;
   gmp: number;
+  isAvailable?: boolean;
   kostak?: number;
   subjectToSauda?: number;
   lastUpdated: string;
-  status: 'ACTIVE' | 'DELAYED';
+  status: 'ACTIVE' | 'DELAYED' | 'UNAVAILABLE';
 }
 
 export interface AnnouncementItem {

@@ -1,6 +1,7 @@
-import React, { useState, lazy, Suspense } from 'react';
+import React, { useState, useRef, lazy, Suspense } from 'react';
 import {
   FileSpreadsheet,
+  FileText,
   ArrowLeft,
   Sun,
   Moon,
@@ -46,8 +47,10 @@ export const Header: React.FC<HeaderProps> = ({
   const { theme, toggleTheme, isDark } = useTheme();
   const { activeAlerts, unreadTriggeredCount, openAlertModal } = usePriceAlerts();
   const [downloading, setDownloading] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [syncToast, setSyncToast] = useState<{ text: string; isError?: boolean } | null>(null);
+  const syncInFlightRef = useRef(false);
 
   // Modals state (IPO ingestion is strictly Admin-only, never mounted in public Header)
   const [isShareOpen, setIsShareOpen] = useState(false);
@@ -88,22 +91,64 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
+  const handleExportPdf = async () => {
+    if (!selectedIPO || downloadingPdf) return;
+    setDownloadingPdf(true);
+    try {
+      const { downloadIPOResearchPDF } = await import('../services/pdfExport');
+      downloadIPOResearchPDF(selectedIPO);
+      trackDownloadAsset({
+        ipoSlug: getIPOSlug(selectedIPO),
+        ipoName: selectedIPO.company.name,
+        ipoCin: selectedIPO.company.cin,
+        assetType: 'RHP',
+      });
+    } catch (err) {
+      console.error('Failed to generate PDF research summary:', err);
+      setSyncToast({ text: 'PDF export failed. Please try again.', isError: true });
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
   const handleLiveSync = async () => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
     setSyncing(true);
     setSyncToast(null);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => {
+      controller.abort(new DOMException('Sync timed out after 12s', 'TimeoutError'));
+    }, 12_000);
     try {
       const res = await fetch('/api/v1/sync/exchanges', {
         method: 'POST',
+        signal: controller.signal,
       });
-      const data = await res.json();
-      if (data.success) {
-        setSyncToast(data.message || 'Live synchronization with NSE/BSE & Grey Market complete!');
-        if (onSyncCompleted) onSyncCompleted(data.data, data.syncTimestamp);
-        setTimeout(() => setSyncToast(null), 4000);
+      if (!res.ok) {
+        throw new Error(`Sync failed (HTTP ${res.status})`);
       }
-    } catch (err) {
+      const data = await res.json();
+      if (!data?.success) {
+        throw new Error(data?.error || 'Upstream sync returned unsuccessful response');
+      }
+      setSyncToast({
+        text: data.message || 'Live synchronization with NSE/BSE complete.',
+        isError: false,
+      });
+      if (onSyncCompleted) onSyncCompleted(data.data, data.syncTimestamp);
+      window.setTimeout(() => setSyncToast(null), 5000);
+    } catch (err: any) {
+      const isTimeout = err?.name === 'TimeoutError' || /timed out/i.test(String(err?.message || ''));
+      const msg = isTimeout
+        ? 'Sync timed out after 12s — showing last cached data.'
+        : err?.message || 'Live sync failed. Please retry.';
       console.error('Sync failed:', err);
+      setSyncToast({ text: msg, isError: true });
+      window.setTimeout(() => setSyncToast(null), 6000);
     } finally {
+      window.clearTimeout(timeoutId);
+      syncInFlightRef.current = false;
       setSyncing(false);
     }
   };
@@ -325,6 +370,19 @@ export const Header: React.FC<HeaderProps> = ({
                 {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
               </button>
 
+              {/* One-Click PDF Research Summary Export */}
+              {selectedIPO && (
+                <button
+                  onClick={handleExportPdf}
+                  disabled={downloadingPdf}
+                  className="flex items-center gap-1.5 bg-[#B51A2B] hover:bg-[#991524] text-white px-3 py-1.5 rounded-lg text-xs font-semibold shadow-xs transition disabled:opacity-50 cursor-pointer"
+                  title="Download one-click PDF research summary (Issue Snapshot, Financials, DuPont & Risks)"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">{downloadingPdf ? 'Building...' : 'PDF'}</span>
+                </button>
+              )}
+
               {/* Excel Export Button */}
               {selectedIPO && (
                 <button
@@ -343,9 +401,15 @@ export const Header: React.FC<HeaderProps> = ({
 
         {/* Sync Toast Notification */}
         {syncToast && (
-          <div className="mt-2 py-1 px-3 rounded-md bg-blue-600/20 border border-blue-500/40 text-blue-400 text-xs font-mono flex items-center justify-between animate-in fade-in">
-            <span>✓ {syncToast}</span>
-            <button onClick={() => setSyncToast(null)} className="text-slate-400 hover:text-white">
+          <div
+            className={`mt-2 py-1 px-3 rounded-md border text-xs font-mono flex items-center justify-between animate-in fade-in ${
+              syncToast.isError
+                ? 'bg-rose-600/15 border-rose-500/40 text-rose-500 dark:text-rose-300'
+                : 'bg-blue-600/20 border-blue-500/40 text-blue-600 dark:text-blue-300'
+            }`}
+          >
+            <span>{syncToast.isError ? '⚠ ' : '✓ '}{syncToast.text}</span>
+            <button onClick={() => setSyncToast(null)} className="text-slate-400 hover:text-white ml-2">
               ✕
             </button>
           </div>

@@ -14,7 +14,7 @@ import {
 import { IPORecord } from '../../types/ipo';
 import { LivePrimaryMarketMeta } from '../../services/livePrimaryMarketFeed';
 import { formatDebutReturnPct, inferProvenanceTag, PROVENANCE_LABELS } from '../../types/admin';
-import { formatIndianCurrency, getValuationMultipleSummary } from '../../services/financialMathEngine';
+import { formatIndianCurrency, getValuationMultipleSummary, isGmpQuoteAvailable } from '../../services/financialMathEngine';
 
 interface AdminLivePagesPanelProps {
   publicIPOs: IPORecord[];
@@ -300,8 +300,10 @@ export const AdminLivePagesPanel: React.FC<AdminLivePagesPanelProps> = ({
                 filteredRows.map((ipo) => {
                   const isSme = ipo.issue.boardType === 'SME' || /sme|emerge/i.test(ipo.issue.exchange);
                   const isTba = !!ipo.issue.isPriceBandTba || ipo.issue.priceBandHigh <= 0;
-                  const gmp = ipo.gmpQuotes[0]?.gmp ?? 0;
-                  const gmpPct = !isTba && ipo.issue.priceBandHigh > 0 ? (gmp / ipo.issue.priceBandHigh) * 100 : null;
+                  const primaryGmpQuote = ipo.gmpQuotes[0];
+                  const hasGmpQuote = isGmpQuoteAvailable(primaryGmpQuote);
+                  const gmp = primaryGmpQuote?.gmp ?? 0;
+                  const gmpPct = hasGmpQuote && !isTba && ipo.issue.priceBandHigh > 0 ? (gmp / ipo.issue.priceBandHigh) * 100 : null;
                   const totalSub =
                     ipo.subscriptions.find(
                       (s) => s.category.toLowerCase().includes('overall') || s.category.toLowerCase().includes('total')
@@ -352,9 +354,9 @@ export const AdminLivePagesPanel: React.FC<AdminLivePagesPanelProps> = ({
                       </td>
 
                       <td className="py-2.5 px-3 text-right whitespace-nowrap">
-                        {ipo.gmpQuotes[0] ? (
+                        {hasGmpQuote ? (
                           <div>
-                            <span className={gmp >= 0 ? 'text-emerald-300 font-bold' : 'text-rose-300 font-bold'}>
+                            <span className={gmp > 0 ? 'text-emerald-300 font-bold' : gmp < 0 ? 'text-rose-300 font-bold' : 'text-slate-300 font-bold'}>
                               {gmp > 0 ? `+₹${gmp}` : gmp < 0 ? `-₹${Math.abs(gmp)}` : '₹0'}
                             </span>
                             {gmpPct !== null && (
@@ -365,7 +367,9 @@ export const AdminLivePagesPanel: React.FC<AdminLivePagesPanelProps> = ({
                             )}
                           </div>
                         ) : (
-                          <span className="text-slate-500">—</span>
+                          <span className="text-slate-500" title="Numeric GMP unavailable from upstream public feed">
+                            N/A
+                          </span>
                         )}
                       </td>
 
